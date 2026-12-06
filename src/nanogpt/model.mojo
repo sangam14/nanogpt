@@ -652,12 +652,19 @@ struct GPT(Movable):
         if len(idx) == 0 or len(idx) % B != 0:
             raise Error("GPT.forward: idx length must be a positive multiple of batch_size")
         var T = len(idx) // B
-        if T > self.config.block_size or T > self.max_seq_len:
+        if T > self.config.block_size:
             raise Error(
                 "GPT.forward: sequence length T="
                 + String(T)
                 + " exceeds block_size="
                 + String(self.config.block_size)
+            )
+        if T > self.max_seq_len:
+            raise Error(
+                "GPT.forward: sequence length T="
+                + String(T)
+                + " exceeds max_seq_len="
+                + String(self.max_seq_len)
             )
         self.cur_seq_len = T
         var BT = B * T

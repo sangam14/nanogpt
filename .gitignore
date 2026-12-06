@@ -1,6 +1,7 @@
 .worktrees/
 .superpowers/
 .pixi/
+pixi.lock
 __pycache__/
 *.pyc
 data/*/train.bin

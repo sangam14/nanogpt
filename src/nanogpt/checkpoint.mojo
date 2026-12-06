@@ -209,6 +209,57 @@ def _read_header(buf: List[UInt8], path: String) raises -> Tuple[GPTConfig, Int,
     return (cfg^, step, val_loss, version, flags)
 
 
+def read_checkpoint_config(path: String) raises -> GPTConfig:
+    """Read only the `GPTConfig` from an `NGPT` checkpoint header."""
+    var buf: List[UInt8]
+    with open(path, "r") as f:
+        buf = f.read_bytes()
+    var hdr = _read_header(buf, path)
+    return hdr[0].copy()
+
+
+def load_checkpoint_into(
+    ctx: DeviceContext, path: String, mut gpt: GPT, mut opt: AdamWState
+) raises -> Tuple[Int, Float32]:
+    """Load `NGPT` v1/v2 weights and optimizer state into pre-allocated `gpt` and `opt`."""
+    var buf: List[UInt8]
+    with open(path, "r") as f:
+        buf = f.read_bytes()
+
+    var hdr = _read_header(buf, path)
+    var cfg = hdr[0].copy()
+    var step = hdr[1]
+    var val_loss = hdr[2]
+    var version = hdr[3]
+    var flags = hdr[4]
+
+    var offset = 48
+    _read_params(ctx, buf, offset, gpt.params, cfg)
+    if version == 2 and (flags & 1) != 0:
+        _read_params(ctx, buf, offset, opt.m, cfg)
+        _read_params(ctx, buf, offset, opt.v, cfg)
+    if offset != len(buf):
+        raise Error("load_checkpoint_into: unexpected trailing bytes in " + path)
+    return (step, val_loss)
+
+
+def load_checkpoint_weights_into(
+    ctx: DeviceContext, path: String, mut gpt: GPT
+) raises -> Tuple[Int, Float32]:
+    """Load `NGPT` v1/v2 weights into pre-allocated `gpt`."""
+    var buf: List[UInt8]
+    with open(path, "r") as f:
+        buf = f.read_bytes()
+
+    var hdr = _read_header(buf, path)
+    var cfg = hdr[0].copy()
+    var step = hdr[1]
+    var val_loss = hdr[2]
+    var offset = 48
+    _read_params(ctx, buf, offset, gpt.params, cfg)
+    return (step, val_loss)
+
+
 def load_checkpoint(
     ctx: DeviceContext, path: String, batch_size: Int, seq_len: Int
 ) raises -> Tuple[GPT, Int, Float32]:

@@ -9,14 +9,14 @@ from nanogpt.data import Dataset, CharTokenizer
 from nanogpt.tensor import GpuTensor
 from nanogpt.model import GPT, GPTParameters, AdamWState
 from nanogpt.kernels.optimizer import grad_norm_sq_into, scale_tensor, adamw_step
-from nanogpt.checkpoint import save_checkpoint_with_opt, load_checkpoint_with_opt
+from nanogpt.checkpoint import save_checkpoint_with_opt, load_checkpoint_into
 
 
 def get_lr(step: Int, tc: TrainConfig) -> Float32:
     """Linear warmup followed by cosine learning-rate decay."""
     if step < tc.warmup_iters:
         return tc.learning_rate * Float32(step + 1) / Float32(tc.warmup_iters + 1)
-    if step > tc.lr_decay_iters:
+    if step >= tc.lr_decay_iters or tc.lr_decay_iters <= tc.warmup_iters:
         return tc.min_lr
     var decay_ratio = Float32(step - tc.warmup_iters) / Float32(
         tc.lr_decay_iters - tc.warmup_iters
@@ -148,6 +148,7 @@ def main() raises:
     var lr = Float32(1e-3)
     var eval_interval = 100
     var grad_accum = 1
+    var bias = False
     var resume_path = String("")
 
     var args = argv()
@@ -181,7 +182,20 @@ def main() raises:
             eval_interval = atol(val)
         elif flag == "--grad-accum":
             grad_accum = atol(val)
+        elif flag == "--bias":
+            bias = (val == "1" or val == "true")
         i += 2
+
+    if (
+        max_iters <= 0
+        or batch_size <= 0
+        or block_size <= 0
+        or eval_interval <= 0
+        or grad_accum <= 0
+    ):
+        raise Error(
+            "train: --max-iters, --batch-size, --block-size, --eval-interval, and --grad-accum must be > 0"
+        )
 
     var tok = CharTokenizer.load(data_dir + "/meta.json")
     var train_ds = Dataset.load(data_dir + "/train.bin")
@@ -194,7 +208,7 @@ def main() raises:
         n_head=n_head,
         n_embd=n_embd,
         dropout=dropout,
-        bias=False,
+        bias=bias,
     )
     var tc = TrainConfig(
         batch_size=batch_size,
@@ -214,11 +228,9 @@ def main() raises:
     var start_step = 1
     var best_val = Float32(1e30)
     if resume_path != "":
-        var resumed = load_checkpoint_with_opt(ctx, resume_path, batch_size, block_size)
-        gpt = resumed[0]^
-        opt = resumed[1]^
-        start_step = resumed[2] + 1
-        best_val = resumed[3]
+        var resumed = load_checkpoint_into(ctx, resume_path, gpt, opt)
+        start_step = resumed[0] + 1
+        best_val = resumed[1]
         print("Resumed from " + resume_path + " at step " + String(start_step - 1))
 
     print("Training nanoGPT (Metal GPU): params=" + String(gpt.num_parameters()))

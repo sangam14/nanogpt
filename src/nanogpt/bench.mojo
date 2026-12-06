@@ -4,16 +4,20 @@ from std.sys import argv
 from std.time import perf_counter_ns
 from max.gpu.host import DeviceContext
 from nanogpt.config import GPTConfig, TrainConfig
-from nanogpt.model import GPT
-from nanogpt.train import AdamWState, step_adamw
+from nanogpt.model import GPT, AdamWState
+from nanogpt.train import step_adamw
+from nanogpt.checkpoint import read_checkpoint_config, load_checkpoint_weights_into
 
 
 def main() raises:
     var batch_size = 8
     var block_size = 128
+    var vocab_size = 65
     var n_layer = 4
     var n_head = 4
     var n_embd = 128
+    var bias = False
+    var ckpt_path = String("")
     var iters = 10
 
     var args = argv()
@@ -25,37 +29,48 @@ def main() raises:
             batch_size = atol(val)
         elif flag == "--block-size":
             block_size = atol(val)
+        elif flag == "--vocab-size":
+            vocab_size = atol(val)
         elif flag == "--n-layer":
             n_layer = atol(val)
         elif flag == "--n-head":
             n_head = atol(val)
         elif flag == "--n-embd":
             n_embd = atol(val)
+        elif flag == "--bias":
+            bias = (val == "1" or val == "true")
+        elif flag == "--ckpt":
+            ckpt_path = val
         elif flag == "--iters":
             iters = atol(val)
         i += 2
 
-    var cfg = GPTConfig(
+    if iters <= 0 or batch_size <= 0 or block_size <= 0:
+        raise Error("bench: --iters, --batch-size, and --block-size must be > 0")
+
+    var ctx = DeviceContext()
+    var cfg = read_checkpoint_config(ckpt_path) if ckpt_path != "" else GPTConfig(
         block_size=block_size,
-        vocab_size=65,
+        vocab_size=vocab_size,
         n_layer=n_layer,
         n_head=n_head,
         n_embd=n_embd,
         dropout=0.0,
-        bias=False,
+        bias=bias,
     )
+    var gpt = GPT.create(ctx, cfg, batch_size, min(block_size, cfg.block_size))
+    if ckpt_path != "":
+        var _ = load_checkpoint_weights_into(ctx, ckpt_path, gpt)
+    else:
+        gpt.init_weights(ctx, 42)
     var tc = TrainConfig(batch_size=batch_size, max_iters=iters)
-
-    var ctx = DeviceContext()
-    var gpt = GPT.create(ctx, cfg, batch_size, block_size)
-    gpt.init_weights(ctx, 42)
     var opt = AdamWState.create(ctx, cfg)
 
     var idx = List[Int32]()
     var targets = List[Int32]()
-    for k in range(batch_size * block_size):
-        idx.append(Int32(k % 65))
-        targets.append(Int32((k + 1) % 65))
+    for k in range(batch_size * gpt.max_seq_len):
+        idx.append(Int32(k % cfg.vocab_size))
+        targets.append(Int32((k + 1) % cfg.vocab_size))
 
     # Warmup
     for w in range(1, 3):

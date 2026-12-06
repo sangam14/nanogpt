@@ -18,6 +18,7 @@ A from-scratch rewrite of [karpathy/nanoGPT](https://github.com/karpathy/nanoGPT
    sudo xcodebuild -runFirstLaunch
    xcodebuild -downloadComponent MetalToolchain
    ```
+   *(If you don't want to change the system-wide `xcode-select`, you can instead prefix `pixi run` commands with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.)*
 2. **Pixi** package manager:
    ```bash
    curl -fsSL https://pixi.sh/install.sh | sh
@@ -73,3 +74,6 @@ python3 scripts/tokenize.py --decode "$OUT"
 ```bash
 pixi run mojo -I src src/nanogpt/bench.mojo --batch-size 8 --block-size 128 --iters 10
 ```
+
+
+pixi run mojo -I src src/nanogpt/sample.mojo --ckpt ckpt_shakespeare.ckpt --meta data/shakespeare_char/meta.json --prompt "JULIET:" --max-new-tokens 300

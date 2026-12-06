@@ -94,7 +94,7 @@ def generate_tokens(
         seq.append(Int32(0))
     var rng = seed
     var V = gpt.config.vocab_size
-    var block_size = gpt.config.block_size
+    var block_size = min(gpt.config.block_size, gpt.max_seq_len)
 
     for _ in range(max_new_tokens):
         var start = 0

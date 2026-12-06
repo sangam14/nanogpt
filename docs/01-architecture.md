@@ -24,8 +24,8 @@ Let `B` = batch size, `T` = sequence length (`T <= block_size`), `C` = `n_embd`,
 flowchart TD
     IDX["idx [B, T] (int32)"] --> EMB["embedding_fwd: wte[V,C] + wpe[T,C] -> [B*T, C]"]
     EMB --> DROP0["dropout_fwd (Philox-2x32)"]
-    DROP0 --> BLOCK["Transformer Block x n_layer"]
-    subgraph BLOCK["Transformer Block (Pre-Norm)"]
+    DROP0 --> BLOCK_0["Transformer Block x n_layer"]
+    subgraph BLOCK_0["Transformer Block (Pre-Norm)"]
         direction TB
         LN1["layernorm_fwd -> [B*T, C]"] --> QKV["c_attn: matmul_nt -> [B*T, 3*C]"]
         QKV --> SPLIT["_qkv_split_kernel -> Q, K, V [B*H, T, hs]"]
@@ -35,7 +35,7 @@ flowchart TD
         CPROJ --> LN2["layernorm_fwd -> [B*T, C]"]
         LN2 --> MLP["mlp_fc [B*T, 4C] -> gelu_fwd -> mlp_proj [B*T, C] + dropout + residual -> res2"]
     end
-    BLOCK --> LNF["Final layernorm_fwd -> ln_f_out [B*T, C]"]
+    BLOCK_0 --> LNF["Final layernorm_fwd -> ln_f_out [B*T, C]"]
     LNF --> HEAD["Tied LM Head: ln_f_out @ wte^T -> logits [B*T, V]"]
     HEAD --> LOSS["cross_entropy_fwd_bwd -> scalar loss + dlogits [B*T, V]"]
 ```
