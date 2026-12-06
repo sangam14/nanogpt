@@ -5,6 +5,7 @@ from nanogpt.train import get_lr
 from nanogpt.architectures.mlp_mixer import MLPMixerConfig, MLPMixer, step_mixer_adamw
 from nanogpt.architectures.rnn_lstm import RNNConfig, RNNLM, step_rnn_adamw, LSTMLM, step_lstm_adamw
 from nanogpt.architectures.resnet import ResNetConfig, ResNet, step_resnet_adamw
+from nanogpt.architectures.dit import DiTConfig, DiT, step_dit_adamw
 
 
 def test_mlp_mixer(ctx: DeviceContext) raises:
@@ -180,9 +181,57 @@ def test_resnet(ctx: DeviceContext) raises:
         raise Error("ResNet failed to overfit: " + String(l_rn))
 
 
+def test_dit(ctx: DeviceContext) raises:
+    var cfg = DiTConfig(img_size=8, patch_size=4, in_chans=3, num_classes=4, n_layer=2, n_head=2, n_embd=16)
+    var B = 2
+    var dit = DiT.create(ctx, cfg, B)
+    dit.init_weights(ctx, 42)
+
+    var x_t = List[Float32]()
+    var eps_tgt = List[Float32]()
+    for i in range(B * 8 * 8 * 3):
+        x_t.append(Float32((i % 11) - 5) * 0.1)
+        eps_tgt.append(Float32((i % 7) - 3) * 0.1)
+    var t_steps = List[Int32]()
+    t_steps.append(10); t_steps.append(25)
+    var y_cls = List[Int32]()
+    y_cls.append(1); y_cls.append(3)
+
+    dit.zero_grad(ctx)
+    var _ = dit.forward(ctx, x_t, t_steps, y_cls, eps_tgt)
+    dit.backward(ctx)
+
+    var g = dit.grads.blocks[0].ada_w.to_host(ctx)[5]
+    var orig = dit.params.blocks[0].ada_w.to_host(ctx)
+    var eps = Float32(1e-3)
+    var p = orig.copy(); p[5] += eps
+    var mn = orig.copy(); mn[5] -= eps
+    var tp = GpuTensor.from_host(ctx, p, dit.params.blocks[0].ada_w.d0, dit.params.blocks[0].ada_w.d1)
+    ctx.enqueue_copy(dit.params.blocks[0].ada_w.device_buffer, tp.device_buffer); ctx.synchronize()
+    var lp = dit.forward(ctx, x_t, t_steps, y_cls, eps_tgt)
+    var tm = GpuTensor.from_host(ctx, mn, dit.params.blocks[0].ada_w.d0, dit.params.blocks[0].ada_w.d1)
+    ctx.enqueue_copy(dit.params.blocks[0].ada_w.device_buffer, tm.device_buffer); ctx.synchronize()
+    var lm = dit.forward(ctx, x_t, t_steps, y_cls, eps_tgt)
+    var to = GpuTensor.from_host(ctx, orig, dit.params.blocks[0].ada_w.d0, dit.params.blocks[0].ada_w.d1)
+    ctx.enqueue_copy(dit.params.blocks[0].ada_w.device_buffer, to.device_buffer); ctx.synchronize()
+    if abs((lp - lm) / (Float32(2.0) * eps) - g) >= 2e-2:
+        raise Error("DiT ada_w finite-diff mismatch")
+
+    var tc = TrainConfig(batch_size=B, max_iters=80, learning_rate=1e-2, min_lr=1e-2, warmup_iters=0, lr_decay_iters=80, weight_decay=0.0)
+    var l_dit = Float32(0.0)
+    for step in range(1, 81):
+        dit.zero_grad(ctx)
+        l_dit = dit.forward(ctx, x_t, t_steps, y_cls, eps_tgt)
+        dit.backward(ctx)
+        step_dit_adamw(ctx, dit, get_lr(step, tc), tc, step)
+    if l_dit >= 0.02:
+        raise Error("DiT failed to overfit MSE: " + String(l_dit))
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_mlp_mixer(ctx)
     test_rnn_and_lstm(ctx)
     test_resnet(ctx)
+    test_dit(ctx)
     print("test_architectures PASSED!")
