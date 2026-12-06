@@ -8,6 +8,7 @@ A from-scratch rewrite of [karpathy/nanoGPT](https://github.com/karpathy/nanoGPT
 - [02 — Metal GPU Programming in Mojo](docs/02-metal-gpu-mojo.md)
 - [03 — Forward & Backward Math Reference](docs/03-forward-backward.md)
 - [04 — Training, Checkpointing, & Sampling](docs/04-training-sampling.md)
+- [05 — Vision Transformer (ViT)](docs/05-vision-transformer.md)
 
 ## Prerequisites (macOS Apple Silicon)
 
@@ -73,6 +74,16 @@ python3 scripts/tokenize.py --decode "$OUT"
 
 ```bash
 pixi run mojo -I src src/nanogpt/bench.mojo --batch-size 8 --block-size 128 --iters 10
+```
+
+### 5. Train Vision Transformer (ViT) on CIFAR-10
+
+```bash
+# Prepare HuggingFace uoft-cs/cifar10 binary files
+python3 data/cifar10/prepare.py
+
+# Train ViT on Metal GPU and evaluate test accuracy
+pixi run mojo -I src src/nanogpt/train_vit.mojo --max-iters 500 --batch-size 32 --eval-interval 100
 ```
 
 
