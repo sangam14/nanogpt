@@ -7,6 +7,7 @@ from nanogpt.architectures.rnn_lstm import RNNConfig, RNNLM, step_rnn_adamw, LST
 from nanogpt.architectures.resnet import ResNetConfig, ResNet, step_resnet_adamw
 from nanogpt.architectures.dit import DiTConfig, DiT, step_dit_adamw
 from nanogpt.architectures.moe import MoEConfig, MoELM, step_moe_adamw
+from nanogpt.architectures.mamba import MambaConfig, MambaLM, step_mamba_adamw
 
 
 def test_mlp_mixer(ctx: DeviceContext) raises:
@@ -291,6 +292,68 @@ def test_moe(ctx: DeviceContext) raises:
         raise Error("MoE failed to overfit!")
 
 
+def test_mamba(ctx: DeviceContext) raises:
+    var cfg = MambaConfig(
+        vocab_size=16, block_size=8, n_layer=2, n_embd=16,
+        d_state=8, d_conv=4, expand=2,
+    )
+    var B = 2
+    var m = MambaLM.create(ctx, cfg, B)
+    m.init_weights(ctx, 42)
+
+    var tokens = List[Int32]()
+    var targets = List[Int32]()
+    for b in range(B):
+        for t in range(cfg.block_size):
+            tokens.append(Int32((b * 3 + t) % cfg.vocab_size))
+            targets.append(Int32((b * 3 + t + 1) % cfg.vocab_size))
+
+    # Finite-difference check on A_log[0..3]
+    var base_loss = m.forward_loss(ctx, tokens, targets)
+    m.backward(ctx, tokens)
+    ctx.synchronize()
+    var grad_A = m.blocks[0].d_A_log.to_host(ctx)
+    var eps = Float32(1e-3)
+    var max_err = Float32(0.0)
+    var A_host = m.blocks[0].A_log.to_host(ctx)
+    for idx in range(4):
+        var orig = A_host[idx]
+        A_host[idx] = orig + eps
+        ctx.enqueue_copy(m.blocks[0].A_log.device_buffer, A_host.unsafe_ptr())
+        var lp = m.forward_loss(ctx, tokens, targets)
+        A_host[idx] = orig - eps
+        ctx.enqueue_copy(m.blocks[0].A_log.device_buffer, A_host.unsafe_ptr())
+        var lm = m.forward_loss(ctx, tokens, targets)
+        A_host[idx] = orig
+        ctx.enqueue_copy(m.blocks[0].A_log.device_buffer, A_host.unsafe_ptr())
+        var fd = (lp - lm) / (Float32(2.0) * eps)
+        var err = abs(fd - grad_A[idx])
+        if err > max_err:
+            max_err = err
+    print("  [Mamba] A_log grad max_err =", max_err)
+    if max_err > 5e-2:
+        raise Error("Mamba A_log gradient mismatch!")
+
+    # Overfit test
+    var tcfg = TrainConfig(
+        learning_rate=3e-3, min_lr=3e-3, warmup_iters=0, max_iters=60,
+        weight_decay=0.0, beta1=0.9, beta2=0.999,
+    )
+    var first_loss = Float32(0.0)
+    var last_loss = Float32(0.0)
+    for step in range(60):
+        var loss = m.forward_loss(ctx, tokens, targets)
+        if step == 0:
+            first_loss = loss
+        last_loss = loss
+        m.backward(ctx, tokens)
+        var lr = get_lr(step + 1, tcfg)
+        step_mamba_adamw(ctx, m, lr, tcfg.beta1, tcfg.beta2, Float32(1e-8), tcfg.weight_decay, step + 1)
+    print("  [Mamba] step 0 loss =", first_loss, "step 59 loss =", last_loss)
+    if not (last_loss < first_loss * 0.35):
+        raise Error("Mamba failed to overfit!")
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_mlp_mixer(ctx)
@@ -298,4 +361,5 @@ def main() raises:
     test_resnet(ctx)
     test_dit(ctx)
     test_moe(ctx)
+    test_mamba(ctx)
     print("test_architectures PASSED!")
