@@ -10,6 +10,7 @@ A from-scratch rewrite of [karpathy/nanoGPT](https://github.com/karpathy/nanoGPT
 - [04 — Training, Checkpointing, & Sampling](docs/04-training-sampling.md)
 - [05 — Vision Transformer (ViT)](docs/05-vision-transformer.md)
 - [06 — Modern LLM Features (Packing, BPE, RoPE, KV Cache, Speculative, MTP)](docs/06-modern-llm-features.md)
+- [07 — Architectures & Attention Variants (GQA, Cross, Sparse, Linear, MLA, Mixer, RNN, LSTM, ResNet, DiT, MoE, Mamba)](docs/07-architectures-and-attention.md)
 
 ## Prerequisites (macOS Apple Silicon)
 
