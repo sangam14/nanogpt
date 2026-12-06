@@ -1,12 +1,12 @@
-"""Tiled Apple Silicon Metal GPU matrix multiplication kernels (NN, NT, TN).
+"""Register-blocked tiled Apple Silicon Metal GPU matrix multiplication kernels (NN, NT, TN).
 
-All three variants use a 16x16 threadgroup tile in shared (threadgroup) memory:
-  - Each threadgroup computes one 16x16 output tile of C[batch, row, col].
-  - Along the K dimension, threads cooperatively load 16x16 tiles of A and B
-    into threadgroup memory, synchronize with `barrier()`, and accumulate dot
-    products before advancing to the next K tile.
-  - Out-of-bounds loads (for matrix dimensions not divisible by 16) are
-    zero-padded in shared memory so the inner loop remains branch-free.
+All three variants compute 32x32 output tiles of C[batch, row, col] using a 16x16
+threadgroup (256 threads), where each thread accumulates a 2x2 register tile:
+  - `tile_a` has shape [32, 16] and `tile_b` has shape [16, 32] in threadgroup memory.
+  - Each thread loads 2 elements of A and 2 elements of B per K-tile (BK = 16),
+    halving barrier overhead and global memory traffic vs 16x16 (1x1/thread) tiling.
+  - Out-of-bounds loads (for dimensions not divisible by 32/16) are zero-padded
+    in shared memory so the inner loop remains branch-free.
 """
 
 from std.math import ceildiv
@@ -16,7 +16,9 @@ from max.gpu.host import DeviceContext
 from max.gpu.memory import AddressSpace
 from nanogpt.tensor import GpuTensor
 
-comptime TILE = 16
+comptime BM = 32
+comptime BN = 32
+comptime BK = 16
 
 
 def _matmul_kernel[
@@ -31,23 +33,26 @@ def _matmul_kernel[
     N: Int32,
     K: Int32,
 ):
-    """Batched tiled matrix multiply kernel parameterized at compile time.
+    """Batched 2x2 register-blocked tiled matmul kernel.
 
-    Grid: (ceildiv(N, 16), ceildiv(M, 16), batch)
+    Grid: (ceildiv(N, 32), ceildiv(M, 32), batch)
     Block: (16, 16, 1)
     """
     var tile_a = stack_allocation[
-        TILE * TILE, Float32, address_space = AddressSpace.SHARED
+        BM * BK, Float32, address_space = AddressSpace.SHARED
     ]()
     var tile_b = stack_allocation[
-        TILE * TILE, Float32, address_space = AddressSpace.SHARED
+        BK * BN, Float32, address_space = AddressSpace.SHARED
     ]()
 
     var ba = Int(block_idx.z)
-    var tx = Int(thread_idx.x)
-    var ty = Int(thread_idx.y)
-    var row = Int(block_idx.y) * TILE + ty
-    var col = Int(block_idx.x) * TILE + tx
+    var tx = Int(thread_idx.x)  # 0..15
+    var ty = Int(thread_idx.y)  # 0..15
+
+    var row0 = Int(block_idx.y) * BM + ty
+    var row1 = row0 + 16
+    var col0 = Int(block_idx.x) * BN + tx
+    var col1 = col0 + 16
 
     var m_i = Int(M)
     var n_i = Int(N)
@@ -57,44 +62,97 @@ def _matmul_kernel[
     var b_base = ba * k_i * n_i
     var c_base = ba * m_i * n_i
 
-    var acc: Float32 = 0.0
-    var num_tiles = ceildiv(k_i, TILE)
+    var acc00: Float32 = 0.0
+    var acc01: Float32 = 0.0
+    var acc10: Float32 = 0.0
+    var acc11: Float32 = 0.0
+
+    var num_tiles = ceildiv(k_i, BK)
 
     for t in range(num_tiles):
-        var k_a = t * TILE + tx
-        var k_b = t * TILE + ty
+        var k_a = t * BK + tx
+        var k_b = t * BK + ty
 
-        # Load A[row, k_a] (or A^T[row, k_a] = A[k_a, row]) into shared tile
-        if row < m_i and k_a < k_i:
-            comptime if trans_a:
-                tile_a[unsafe_offset = ty * TILE + tx] = a[unsafe_offset = a_base + k_a * m_i + row]
+        # Load 2 rows of A into tile_a[32, 16]
+        if k_a < k_i:
+            if row0 < m_i:
+                comptime if trans_a:
+                    tile_a[unsafe_offset = ty * BK + tx] = a[unsafe_offset = a_base + k_a * m_i + row0]
+                else:
+                    tile_a[unsafe_offset = ty * BK + tx] = a[unsafe_offset = a_base + row0 * k_i + k_a]
             else:
-                tile_a[unsafe_offset = ty * TILE + tx] = a[unsafe_offset = a_base + row * k_i + k_a]
-        else:
-            tile_a[unsafe_offset = ty * TILE + tx] = 0.0
+                tile_a[unsafe_offset = ty * BK + tx] = 0.0
 
-        # Load B[k_b, col] (or B^T[k_b, col] = B[col, k_b]) into shared tile
-        if k_b < k_i and col < n_i:
-            comptime if trans_b:
-                tile_b[unsafe_offset = ty * TILE + tx] = b[unsafe_offset = b_base + col * k_i + k_b]
+            if row1 < m_i:
+                comptime if trans_a:
+                    tile_a[unsafe_offset = (ty + 16) * BK + tx] = a[unsafe_offset = a_base + k_a * m_i + row1]
+                else:
+                    tile_a[unsafe_offset = (ty + 16) * BK + tx] = a[unsafe_offset = a_base + row1 * k_i + k_a]
             else:
-                tile_b[unsafe_offset = ty * TILE + tx] = b[unsafe_offset = b_base + k_b * n_i + col]
+                tile_a[unsafe_offset = (ty + 16) * BK + tx] = 0.0
         else:
-            tile_b[unsafe_offset = ty * TILE + tx] = 0.0
+            tile_a[unsafe_offset = ty * BK + tx] = 0.0
+            tile_a[unsafe_offset = (ty + 16) * BK + tx] = 0.0
+
+        # Load 2 cols of B into tile_b[16, 32]
+        if k_b < k_i:
+            if col0 < n_i:
+                comptime if trans_b:
+                    tile_b[unsafe_offset = ty * BN + tx] = b[unsafe_offset = b_base + col0 * k_i + k_b]
+                else:
+                    tile_b[unsafe_offset = ty * BN + tx] = b[unsafe_offset = b_base + k_b * n_i + col0]
+            else:
+                tile_b[unsafe_offset = ty * BN + tx] = 0.0
+
+            if col1 < n_i:
+                comptime if trans_b:
+                    tile_b[unsafe_offset = ty * BN + (tx + 16)] = b[unsafe_offset = b_base + col1 * k_i + k_b]
+                else:
+                    tile_b[unsafe_offset = ty * BN + (tx + 16)] = b[unsafe_offset = b_base + k_b * n_i + col1]
+            else:
+                tile_b[unsafe_offset = ty * BN + (tx + 16)] = 0.0
+        else:
+            tile_b[unsafe_offset = ty * BN + tx] = 0.0
+            tile_b[unsafe_offset = ty * BN + (tx + 16)] = 0.0
 
         barrier()
 
-        for kk in range(TILE):
-            acc += tile_a[unsafe_offset = ty * TILE + kk] * tile_b[unsafe_offset = kk * TILE + tx]
+        for kk in range(BK):
+            var a0 = tile_a[unsafe_offset = ty * BK + kk]
+            var a1 = tile_a[unsafe_offset = (ty + 16) * BK + kk]
+            var b0 = tile_b[unsafe_offset = kk * BN + tx]
+            var b1 = tile_b[unsafe_offset = kk * BN + (tx + 16)]
+            acc00 += a0 * b0
+            acc01 += a0 * b1
+            acc10 += a1 * b0
+            acc11 += a1 * b1
 
         barrier()
 
-    if row < m_i and col < n_i:
-        var out_idx = c_base + row * n_i + col
+    if row0 < m_i and col0 < n_i:
+        var i00 = c_base + row0 * n_i + col0
         comptime if accumulate:
-            c[unsafe_offset=out_idx] = c[unsafe_offset=out_idx] + acc
+            c[unsafe_offset=i00] = c[unsafe_offset=i00] + acc00
         else:
-            c[unsafe_offset=out_idx] = acc
+            c[unsafe_offset=i00] = acc00
+    if row0 < m_i and col1 < n_i:
+        var i01 = c_base + row0 * n_i + col1
+        comptime if accumulate:
+            c[unsafe_offset=i01] = c[unsafe_offset=i01] + acc01
+        else:
+            c[unsafe_offset=i01] = acc01
+    if row1 < m_i and col0 < n_i:
+        var i10 = c_base + row1 * n_i + col0
+        comptime if accumulate:
+            c[unsafe_offset=i10] = c[unsafe_offset=i10] + acc10
+        else:
+            c[unsafe_offset=i10] = acc10
+    if row1 < m_i and col1 < n_i:
+        var i11 = c_base + row1 * n_i + col1
+        comptime if accumulate:
+            c[unsafe_offset=i11] = c[unsafe_offset=i11] + acc11
+        else:
+            c[unsafe_offset=i11] = acc11
 
 
 def matmul_nn(
@@ -115,8 +173,8 @@ def matmul_nn(
         Int32(M),
         Int32(N),
         Int32(K),
-        grid_dim=(ceildiv(N, TILE), ceildiv(M, TILE), batch),
-        block_dim=(TILE, TILE, 1),
+        grid_dim=(ceildiv(N, BN), ceildiv(M, BM), batch),
+        block_dim=(16, 16, 1),
     )
 
 
@@ -138,8 +196,8 @@ def matmul_nt(
         Int32(M),
         Int32(N),
         Int32(K),
-        grid_dim=(ceildiv(N, TILE), ceildiv(M, TILE), batch),
-        block_dim=(TILE, TILE, 1),
+        grid_dim=(ceildiv(N, BN), ceildiv(M, BM), batch),
+        block_dim=(16, 16, 1),
     )
 
 
@@ -163,8 +221,8 @@ def matmul_tn(
             Int32(M),
             Int32(N),
             Int32(K),
-            grid_dim=(ceildiv(N, TILE), ceildiv(M, TILE), batch),
-            block_dim=(TILE, TILE, 1),
+            grid_dim=(ceildiv(N, BN), ceildiv(M, BM), batch),
+            block_dim=(16, 16, 1),
         )
     else:
         ctx.enqueue_function[_matmul_kernel[True, False, False]](
@@ -174,6 +232,6 @@ def matmul_tn(
             Int32(M),
             Int32(N),
             Int32(K),
-            grid_dim=(ceildiv(N, TILE), ceildiv(M, TILE), batch),
-            block_dim=(TILE, TILE, 1),
+            grid_dim=(ceildiv(N, BN), ceildiv(M, BM), batch),
+            block_dim=(16, 16, 1),
         )

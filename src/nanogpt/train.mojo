@@ -6,8 +6,9 @@ from std.time import perf_counter_ns
 from max.gpu.host import DeviceContext
 from nanogpt.config import GPTConfig, TrainConfig
 from nanogpt.data import Dataset, CharTokenizer
+from nanogpt.tensor import GpuTensor
 from nanogpt.model import GPT, GPTParameters
-from nanogpt.kernels.optimizer import grad_norm_sq, scale_tensor, adamw_step
+from nanogpt.kernels.optimizer import grad_norm_sq_into, scale_tensor, adamw_step
 from nanogpt.checkpoint import save_checkpoint
 
 
@@ -44,27 +45,32 @@ def get_lr(step: Int, tc: TrainConfig) -> Float32:
 
 
 def _compute_global_grad_norm(ctx: DeviceContext, gpt: GPT) raises -> Float32:
-    var sum_sq = (
-        grad_norm_sq(ctx, gpt.grads.wte)
-        + grad_norm_sq(ctx, gpt.grads.wpe)
-        + grad_norm_sq(ctx, gpt.grads.ln_f_w)
-    )
+    var n_slots = 4 + gpt.config.n_layer * 12
+    var scratch = GpuTensor.zeros(ctx, n_slots)
+    var s = 0
+    grad_norm_sq_into(ctx, gpt.grads.wte, scratch, s); s += 1
+    grad_norm_sq_into(ctx, gpt.grads.wpe, scratch, s); s += 1
+    grad_norm_sq_into(ctx, gpt.grads.ln_f_w, scratch, s); s += 1
     if gpt.config.bias:
-        sum_sq += grad_norm_sq(ctx, gpt.grads.ln_f_b)
+        grad_norm_sq_into(ctx, gpt.grads.ln_f_b, scratch, s); s += 1
     for l in range(gpt.config.n_layer):
-        sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].ln1_w)
-        sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].c_attn_w)
-        sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].c_proj_w)
-        sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].ln2_w)
-        sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].mlp_fc_w)
-        sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].mlp_proj_w)
+        grad_norm_sq_into(ctx, gpt.grads.blocks[l].ln1_w, scratch, s); s += 1
+        grad_norm_sq_into(ctx, gpt.grads.blocks[l].c_attn_w, scratch, s); s += 1
+        grad_norm_sq_into(ctx, gpt.grads.blocks[l].c_proj_w, scratch, s); s += 1
+        grad_norm_sq_into(ctx, gpt.grads.blocks[l].ln2_w, scratch, s); s += 1
+        grad_norm_sq_into(ctx, gpt.grads.blocks[l].mlp_fc_w, scratch, s); s += 1
+        grad_norm_sq_into(ctx, gpt.grads.blocks[l].mlp_proj_w, scratch, s); s += 1
         if gpt.config.bias:
-            sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].ln1_b)
-            sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].c_attn_b)
-            sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].c_proj_b)
-            sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].ln2_b)
-            sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].mlp_fc_b)
-            sum_sq += grad_norm_sq(ctx, gpt.grads.blocks[l].mlp_proj_b)
+            grad_norm_sq_into(ctx, gpt.grads.blocks[l].ln1_b, scratch, s); s += 1
+            grad_norm_sq_into(ctx, gpt.grads.blocks[l].c_attn_b, scratch, s); s += 1
+            grad_norm_sq_into(ctx, gpt.grads.blocks[l].c_proj_b, scratch, s); s += 1
+            grad_norm_sq_into(ctx, gpt.grads.blocks[l].ln2_b, scratch, s); s += 1
+            grad_norm_sq_into(ctx, gpt.grads.blocks[l].mlp_fc_b, scratch, s); s += 1
+            grad_norm_sq_into(ctx, gpt.grads.blocks[l].mlp_proj_b, scratch, s); s += 1
+    var vals = scratch.to_host(ctx)
+    var sum_sq: Float32 = 0.0
+    for i in range(s):
+        sum_sq += vals[i]
     return sqrt(sum_sq)
 
 

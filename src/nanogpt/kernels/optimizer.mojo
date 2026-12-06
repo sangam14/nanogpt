@@ -45,6 +45,41 @@ def _norm_sq_kernel(
         partial[unsafe_offset = Int(block_idx.x)] = sdata[unsafe_offset=0]
 
 
+def _norm_sq_single_kernel(
+    x: Pointer[Float32, ImmutAnyOrigin],
+    out_buf: Pointer[Float32, MutAnyOrigin],
+    slot_idx: Int32,
+    n: Int32,
+):
+    """Reduce `sum(x^2)` in one threadgroup and write scalar result to `out_buf[slot_idx]`."""
+    var sdata = stack_allocation[
+        OPT_BLOCK, Float32, address_space = AddressSpace.SHARED
+    ]()
+    var tid = Int(thread_idx.x)
+    var n_i = Int(n)
+
+    var local_sq: Float32 = 0.0
+    var idx = tid
+    while idx < n_i:
+        var v = x[unsafe_offset=idx]
+        local_sq += v * v
+        idx += OPT_BLOCK
+    sdata[unsafe_offset=tid] = local_sq
+    barrier()
+
+    var s = OPT_BLOCK // 2
+    while s > 0:
+        if tid < s:
+            sdata[unsafe_offset=tid] = (
+                sdata[unsafe_offset=tid] + sdata[unsafe_offset = tid + s]
+            )
+        barrier()
+        s //= 2
+
+    if tid == 0:
+        out_buf[unsafe_offset = Int(slot_idx)] = sdata[unsafe_offset=0]
+
+
 def _scale_kernel(
     x: Pointer[Float32, MutAnyOrigin],
     scale: Float32,
@@ -107,6 +142,23 @@ def grad_norm_sq(ctx: DeviceContext, tensor: GpuTensor) raises -> Float32:
     for i in range(NUM_BLOCKS):
         total += partial_host[i]
     return total
+
+
+def grad_norm_sq_into(
+    ctx: DeviceContext,
+    tensor: GpuTensor,
+    mut out_buf: GpuTensor,
+    slot_idx: Int,
+) raises:
+    """Enqueue `sum(tensor^2)` into `out_buf[slot_idx]` without synchronizing."""
+    ctx.enqueue_function[_norm_sq_single_kernel](
+        tensor.device_buffer,
+        out_buf.device_buffer,
+        Int32(slot_idx),
+        Int32(tensor.numel()),
+        grid_dim=1,
+        block_dim=OPT_BLOCK,
+    )
 
 
 def scale_tensor(
