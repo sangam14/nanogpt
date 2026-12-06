@@ -9,6 +9,7 @@ A from-scratch rewrite of [karpathy/nanoGPT](https://github.com/karpathy/nanoGPT
 - [03 — Forward & Backward Math Reference](docs/03-forward-backward.md)
 - [04 — Training, Checkpointing, & Sampling](docs/04-training-sampling.md)
 - [05 — Vision Transformer (ViT)](docs/05-vision-transformer.md)
+- [06 — Modern LLM Features (Packing, BPE, RoPE, KV Cache, Speculative, MTP)](docs/06-modern-llm-features.md)
 
 ## Prerequisites (macOS Apple Silicon)
 
@@ -86,6 +87,12 @@ python3 data/cifar10/prepare.py
 
 # Train ViT on Metal GPU and evaluate test accuracy
 pixi run mojo -I src src/nanogpt/train_vit.mojo --max-iters 500 --batch-size 32 --eval-interval 100
+```
+
+### 6. Train Multi-Token Prediction (MTP) + RoPE
+
+```bash
+pixi run mojo -I src src/nanogpt/train_mtp.mojo --mtp-n 4 --max-iters 200 --batch-size 8 --block-size 64
 ```
 
 

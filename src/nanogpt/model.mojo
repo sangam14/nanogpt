@@ -1103,16 +1103,17 @@ struct GPT(Movable):
 
     def backward(mut self, ctx: DeviceContext) raises:
         """Run explicit GPT backward pass, accumulating into `self.grads`."""
+        self.backward_head(ctx)
+        self.backward_trunk(ctx)
+
+    def backward_head(mut self, ctx: DeviceContext) raises:
+        """Backprop `self.logits` (`dlogits`) through LM head and `ln_f` into `self.d_res`."""
         var B = self.batch_size
         var T = self.cur_seq_len
         var BT = B * T
         var C = self.config.n_embd
-        var H = self.config.n_head
-        var hs = C // H
         var V = self.config.vocab_size
-        var scale = Float32(1.0) / sqrt(Float32(hs))
         var has_bias = self.config.bias
-        var drop_p = self.config.dropout
 
         # 1. LM head backward (weight-tied to wte; self.logits holds dlogits in-place)
         matmul_nn(ctx, self.logits, self.params.wte, self.d_ln, BT, C, V)
@@ -1134,6 +1135,18 @@ struct GPT(Movable):
             C,
             has_bias,
         )
+
+    def backward_trunk(mut self, ctx: DeviceContext) raises:
+        """Backprop `self.d_res` through all Transformer blocks and embeddings."""
+        var B = self.batch_size
+        var T = self.cur_seq_len
+        var BT = B * T
+        var C = self.config.n_embd
+        var H = self.config.n_head
+        var hs = C // H
+        var scale = Float32(1.0) / sqrt(Float32(hs))
+        var has_bias = self.config.bias
+        var drop_p = self.config.dropout
 
         # 3. Transformer blocks in reverse
         for rev in range(self.config.n_layer):

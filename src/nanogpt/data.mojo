@@ -328,7 +328,6 @@ struct ImageDataset(Movable):
         return (x^, y^)
 
 
-
     def get_slice(
         self, start: Int, count: Int
     ) raises -> Tuple[List[Float32], List[Int32]]:
@@ -342,5 +341,3 @@ struct ImageDataset(Movable):
                 x.append(Float32(self.images[base + p]) / Float32(127.5) - Float32(1.0))
             y.append(self.labels[idx])
         return (x^, y^)
-
-
