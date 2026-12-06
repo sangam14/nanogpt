@@ -3,6 +3,7 @@ from nanogpt.config import TrainConfig
 from nanogpt.tensor import GpuTensor
 from nanogpt.train import get_lr
 from nanogpt.architectures.mlp_mixer import MLPMixerConfig, MLPMixer, step_mixer_adamw
+from nanogpt.architectures.rnn_lstm import RNNConfig, RNNLM, step_rnn_adamw, LSTMLM, step_lstm_adamw
 
 
 def test_mlp_mixer(ctx: DeviceContext) raises:
@@ -58,7 +59,85 @@ def test_mlp_mixer(ctx: DeviceContext) raises:
         raise Error("MLPMixer failed to overfit")
 
 
+def test_rnn_and_lstm(ctx: DeviceContext) raises:
+    var cfg = RNNConfig(vocab_size=10, n_embd=8, hidden_size=16)
+    var B = 2
+    var T = 5
+    var idx = List[Int32]()
+    var targets = List[Int32]()
+    for b in range(B):
+        for t in range(T):
+            idx.append(Int32((b * 3 + t) % 10))
+            targets.append(Int32((b * 3 + t + 1) % 10))
+
+    # 1. RNN finite-diff + overfit
+    var rnn = RNNLM.create(ctx, cfg, B, T)
+    rnn.init_weights(ctx, 42)
+    rnn.zero_grad(ctx)
+    var _ = rnn.forward(ctx, idx, targets)
+    rnn.backward(ctx)
+
+    var g_whh = rnn.grads.w_hh.to_host(ctx)[5]
+    var orig = rnn.params.w_hh.to_host(ctx)
+    var eps = Float32(1e-3)
+    var p = orig.copy(); p[5] += eps
+    var mn = orig.copy(); mn[5] -= eps
+    var tp = GpuTensor.from_host(ctx, p, cfg.hidden_size, cfg.hidden_size)
+    ctx.enqueue_copy(rnn.params.w_hh.device_buffer, tp.device_buffer); ctx.synchronize()
+    var lp = rnn.forward(ctx, idx, targets)
+    var tm = GpuTensor.from_host(ctx, mn, cfg.hidden_size, cfg.hidden_size)
+    ctx.enqueue_copy(rnn.params.w_hh.device_buffer, tm.device_buffer); ctx.synchronize()
+    var lm = rnn.forward(ctx, idx, targets)
+    var to = GpuTensor.from_host(ctx, orig, cfg.hidden_size, cfg.hidden_size)
+    ctx.enqueue_copy(rnn.params.w_hh.device_buffer, to.device_buffer); ctx.synchronize()
+    if abs((lp - lm) / (Float32(2.0) * eps) - g_whh) >= 2e-2:
+        raise Error("RNN w_hh finite-diff mismatch")
+
+    var tc = TrainConfig(batch_size=B, max_iters=50, learning_rate=2e-2, min_lr=2e-2, warmup_iters=0, lr_decay_iters=50, weight_decay=0.0)
+    var l_rnn = Float32(0.0)
+    for step in range(1, 51):
+        rnn.zero_grad(ctx)
+        l_rnn = rnn.forward(ctx, idx, targets)
+        rnn.backward(ctx)
+        step_rnn_adamw(ctx, rnn, get_lr(step, tc), tc, step)
+    if l_rnn >= 0.15:
+        raise Error("RNN failed to overfit: " + String(l_rnn))
+
+    # 2. LSTM finite-diff + overfit
+    var lstm = LSTMLM.create(ctx, cfg, B, T)
+    lstm.init_weights(ctx, 42)
+    lstm.zero_grad(ctx)
+    var _ = lstm.forward(ctx, idx, targets)
+    lstm.backward(ctx)
+
+    var g_lwhh = lstm.grads.w_hh.to_host(ctx)[7]
+    var orig_l = lstm.params.w_hh.to_host(ctx)
+    var pl = orig_l.copy(); pl[7] += eps
+    var mnl = orig_l.copy(); mnl[7] -= eps
+    var tpl = GpuTensor.from_host(ctx, pl, 4 * cfg.hidden_size, cfg.hidden_size)
+    ctx.enqueue_copy(lstm.params.w_hh.device_buffer, tpl.device_buffer); ctx.synchronize()
+    var lpl = lstm.forward(ctx, idx, targets)
+    var tml = GpuTensor.from_host(ctx, mnl, 4 * cfg.hidden_size, cfg.hidden_size)
+    ctx.enqueue_copy(lstm.params.w_hh.device_buffer, tml.device_buffer); ctx.synchronize()
+    var lml = lstm.forward(ctx, idx, targets)
+    var tol_t = GpuTensor.from_host(ctx, orig_l, 4 * cfg.hidden_size, cfg.hidden_size)
+    ctx.enqueue_copy(lstm.params.w_hh.device_buffer, tol_t.device_buffer); ctx.synchronize()
+    if abs((lpl - lml) / (Float32(2.0) * eps) - g_lwhh) >= 2e-2:
+        raise Error("LSTM w_hh finite-diff mismatch")
+
+    var tc_lstm = TrainConfig(batch_size=B, max_iters=80, learning_rate=3e-2, min_lr=3e-2, warmup_iters=0, lr_decay_iters=80, weight_decay=0.0)
+    var l_lstm = Float32(0.0)
+    for step in range(1, 81):
+        lstm.zero_grad(ctx)
+        l_lstm = lstm.forward(ctx, idx, targets)
+        lstm.backward(ctx)
+        step_lstm_adamw(ctx, lstm, get_lr(step, tc_lstm), tc_lstm, step)
+    if l_lstm >= 0.15:
+        raise Error("LSTM failed to overfit: " + String(l_lstm))
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_mlp_mixer(ctx)
+    test_rnn_and_lstm(ctx)
     print("test_architectures PASSED!")
