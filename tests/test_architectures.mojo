@@ -4,6 +4,7 @@ from nanogpt.tensor import GpuTensor
 from nanogpt.train import get_lr
 from nanogpt.architectures.mlp_mixer import MLPMixerConfig, MLPMixer, step_mixer_adamw
 from nanogpt.architectures.rnn_lstm import RNNConfig, RNNLM, step_rnn_adamw, LSTMLM, step_lstm_adamw
+from nanogpt.architectures.resnet import ResNetConfig, ResNet, step_resnet_adamw
 
 
 def test_mlp_mixer(ctx: DeviceContext) raises:
@@ -136,8 +137,52 @@ def test_rnn_and_lstm(ctx: DeviceContext) raises:
         raise Error("LSTM failed to overfit: " + String(l_lstm))
 
 
+def test_resnet(ctx: DeviceContext) raises:
+    var cfg = ResNetConfig(img_size=8, in_chans=3, num_classes=4, n_blocks=2, channels=16)
+    var B = 2
+    var rn = ResNet.create(ctx, cfg, B)
+    rn.init_weights(ctx, 42)
+
+    var imgs = List[Float32]()
+    for i in range(B * 8 * 8 * 3):
+        imgs.append(Float32((i % 11) - 5) * 0.1)
+    var labels = List[Int32]()
+    labels.append(0); labels.append(2)
+
+    rn.zero_grad(ctx)
+    var _ = rn.forward(ctx, imgs, labels)
+    rn.backward(ctx)
+
+    var g = rn.grads.blocks[0].conv1_w.to_host(ctx)[5]
+    var orig = rn.params.blocks[0].conv1_w.to_host(ctx)
+    var eps = Float32(1e-3)
+    var p = orig.copy(); p[5] += eps
+    var mn = orig.copy(); mn[5] -= eps
+    var tp = GpuTensor.from_host(ctx, p, rn.params.blocks[0].conv1_w.d0, rn.params.blocks[0].conv1_w.d1)
+    ctx.enqueue_copy(rn.params.blocks[0].conv1_w.device_buffer, tp.device_buffer); ctx.synchronize()
+    var lp = rn.forward(ctx, imgs, labels)
+    var tm = GpuTensor.from_host(ctx, mn, rn.params.blocks[0].conv1_w.d0, rn.params.blocks[0].conv1_w.d1)
+    ctx.enqueue_copy(rn.params.blocks[0].conv1_w.device_buffer, tm.device_buffer); ctx.synchronize()
+    var lm = rn.forward(ctx, imgs, labels)
+    var to = GpuTensor.from_host(ctx, orig, rn.params.blocks[0].conv1_w.d0, rn.params.blocks[0].conv1_w.d1)
+    ctx.enqueue_copy(rn.params.blocks[0].conv1_w.device_buffer, to.device_buffer); ctx.synchronize()
+    if abs((lp - lm) / (Float32(2.0) * eps) - g) >= 2e-2:
+        raise Error("ResNet conv1_w finite-diff mismatch")
+
+    var tc = TrainConfig(batch_size=B, max_iters=80, learning_rate=1e-2, min_lr=1e-2, warmup_iters=0, lr_decay_iters=80, weight_decay=0.0)
+    var l_rn = Float32(0.0)
+    for step in range(1, 81):
+        rn.zero_grad(ctx)
+        l_rn = rn.forward(ctx, imgs, labels)
+        rn.backward(ctx)
+        step_resnet_adamw(ctx, rn, get_lr(step, tc), tc, step)
+    if l_rn >= 0.1:
+        raise Error("ResNet failed to overfit: " + String(l_rn))
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_mlp_mixer(ctx)
     test_rnn_and_lstm(ctx)
+    test_resnet(ctx)
     print("test_architectures PASSED!")
