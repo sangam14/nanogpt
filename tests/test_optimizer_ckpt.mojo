@@ -109,10 +109,76 @@ def test_checkpoint_invalid_magic(ctx: DeviceContext) raises:
         raise Error("Expected error on invalid checkpoint magic")
 
 
+def test_checkpoint_auto_seq_len_and_validation(ctx: DeviceContext) raises:
+    var cfg = GPTConfig(block_size=8, vocab_size=11, n_layer=1, n_head=2, n_embd=16, dropout=0.0, bias=False)
+    var gpt = GPT.create(ctx, cfg, batch_size=1, seq_len=4)
+    gpt.init_weights(ctx, 11)
+    var ckpt_path = "/tmp/nanogpt_test_auto_seq.bin"
+    save_checkpoint(ctx, ckpt_path, gpt, 5, 1.25)
+
+    # seq_len=0 should auto-size to cfg.block_size
+    var loaded = load_checkpoint(ctx, ckpt_path, batch_size=1, seq_len=0)
+    if loaded[0].max_seq_len != 8:
+        raise Error("Expected max_seq_len == block_size (8)")
+
+    # Trailing bytes should be rejected
+    var raw: List[UInt8]
+    with open(ckpt_path, "r") as f:
+        raw = f.read_bytes()
+    raw.append(UInt8(0))
+    var trailing_path = "/tmp/nanogpt_test_trailing.bin"
+    with open(trailing_path, "w") as f:
+        f.write_bytes(raw)
+    var raised = False
+    try:
+        var _ = load_checkpoint(ctx, trailing_path, batch_size=1, seq_len=0)
+    except:
+        raised = True
+    if not raised:
+        raise Error("Expected error on trailing checkpoint bytes")
+
+    # n_head=0 in valid NGPT header should raise cleanly (no SIGFPE)
+    var bad_hdr = List[UInt8]()
+    bad_hdr.append(UInt8(ord("N")))
+    bad_hdr.append(UInt8(ord("G")))
+    bad_hdr.append(UInt8(ord("P")))
+    bad_hdr.append(UInt8(ord("T")))
+    # version=1, block_size=8, vocab_size=11, n_layer=1, n_head=0, n_embd=16
+    var fields = List[Int32]()
+    fields.append(1)
+    fields.append(8)
+    fields.append(11)
+    fields.append(1)
+    fields.append(0)
+    fields.append(16)
+    fields.append(0)
+    fields.append(0)
+    fields.append(0)
+    fields.append(0)
+    fields.append(0)
+    for k in range(len(fields)):
+        var v = fields[k]
+        bad_hdr.append(UInt8(v & 0xFF))
+        bad_hdr.append(UInt8((v >> 8) & 0xFF))
+        bad_hdr.append(UInt8((v >> 16) & 0xFF))
+        bad_hdr.append(UInt8((v >> 24) & 0xFF))
+    var bad_cfg_path = "/tmp/nanogpt_test_bad_cfg.bin"
+    with open(bad_cfg_path, "w") as f:
+        f.write_bytes(bad_hdr)
+    raised = False
+    try:
+        var _ = load_checkpoint(ctx, bad_cfg_path, batch_size=1, seq_len=0)
+    except:
+        raised = True
+    if not raised:
+        raise Error("Expected error on n_head=0 in checkpoint header")
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_adamw_parity(ctx)
     test_grad_clip(ctx)
     test_checkpoint_roundtrip(ctx)
     test_checkpoint_invalid_magic(ctx)
+    test_checkpoint_auto_seq_len_and_validation(ctx)
     print("test_optimizer_ckpt PASSED!")

@@ -78,6 +78,8 @@ def _cross_entropy_fwd_bwd_kernel(
     barrier()
 
     # 3. Normalize probs, compute dlogits, and record target loss
+    if tid == 0:
+        losses[unsafe_offset=r] = 0.0
     var tgt = Int(targets[unsafe_offset=r])
     v = tid
     while v < v_i:

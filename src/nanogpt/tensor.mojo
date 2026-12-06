@@ -11,6 +11,17 @@ def _fill_zero_kernel(buf: Pointer[Float32, MutAnyOrigin], n: Int32):
         buf[unsafe_offset=idx] = 0.0
 
 
+def _copy_slice_kernel(
+    src: Pointer[Float32, ImmutAnyOrigin],
+    dst: Pointer[Float32, MutAnyOrigin],
+    offset: Int32,
+    count: Int32,
+):
+    var idx = Int(block_idx.x * block_dim.x + thread_idx.x)
+    if idx < Int(count):
+        dst[unsafe_offset=idx] = src[unsafe_offset = Int(offset) + idx]
+
+
 def _validate_shape(
     d0: Int, d1: Int, d2: Int, d3: Int
 ) raises -> Tuple[Int, Int, Int, Int, Int]:
@@ -149,5 +160,30 @@ struct GpuTensor(Movable):
         ctx.synchronize()
         var out_list = List[Float32](capacity=n)
         for i in range(n):
+            out_list.append(host_buf[i])
+        return out_list^
+
+    def slice_to_host(
+        self, ctx: DeviceContext, offset: Int, count: Int
+    ) raises -> List[Float32]:
+        """Copy `count` elements starting at `offset` from GPU to host."""
+        var n = self.numel()
+        if offset < 0 or count <= 0 or offset + count > n:
+            raise Error("GpuTensor.slice_to_host: slice out of bounds")
+        var tmp_dev = ctx.enqueue_create_buffer[DType.float32](count)
+        comptime BLOCK = 256
+        ctx.enqueue_function[_copy_slice_kernel](
+            self.device_buffer,
+            tmp_dev,
+            Int32(offset),
+            Int32(count),
+            grid_dim=ceildiv(count, BLOCK),
+            block_dim=BLOCK,
+        )
+        var host_buf = ctx.enqueue_create_host_buffer[DType.float32](count)
+        ctx.enqueue_copy(host_buf, tmp_dev)
+        ctx.synchronize()
+        var out_list = List[Float32](capacity=count)
+        for i in range(count):
             out_list.append(host_buf[i])
         return out_list^

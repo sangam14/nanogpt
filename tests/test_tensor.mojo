@@ -65,10 +65,24 @@ def test_tensor_invalid_shape(ctx: DeviceContext) raises:
         raise Error("Expected error for mismatched host data length")
 
 
+def test_tensor_slice_to_host(ctx: DeviceContext) raises:
+    var data = List[Float32]()
+    for i in range(12):
+        data.append(Float32(i))
+    var t = GpuTensor.from_host(ctx, data, 3, 4)
+    var s = t.slice_to_host(ctx, 4, 4)
+    if len(s) != 4:
+        raise Error("Expected slice length 4")
+    for i in range(4):
+        if s[i] != Float32(4 + i):
+            raise Error("Slice mismatch at " + String(i))
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_configs()
     test_tensor_roundtrip(ctx)
     test_tensor_zeros(ctx)
     test_tensor_invalid_shape(ctx)
+    test_tensor_slice_to_host(ctx)
     print("test_tensor PASSED!")

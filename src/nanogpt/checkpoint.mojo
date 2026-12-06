@@ -147,7 +147,8 @@ def load_checkpoint(
     var val_loss = _read_f32(buf, 40)
 
     var cfg = GPTConfig(block_size, vocab_size, n_layer, n_head, n_embd, dropout, bias)
-    var gpt = GPT.create(ctx, cfg, batch_size, seq_len)
+    var effective_seq_len = seq_len if seq_len > 0 else block_size
+    var gpt = GPT.create(ctx, cfg, batch_size, effective_seq_len)
 
     var offset = 48
     _read_tensor(ctx, buf, offset, gpt.params.wte)
@@ -174,5 +175,7 @@ def load_checkpoint(
     _read_tensor(ctx, buf, offset, gpt.params.ln_f_w)
     if bias:
         _read_tensor(ctx, buf, offset, gpt.params.ln_f_b)
+    if offset != len(buf):
+        raise Error("load_checkpoint: unexpected trailing bytes in " + path)
 
     return (gpt^, step, val_loss)

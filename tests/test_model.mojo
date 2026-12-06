@@ -153,9 +153,39 @@ def test_gpt_weight_tying(ctx: DeviceContext) raises:
         raise Error("Expected non-zero dwte[7] from tied lm_head gradient")
 
 
+def test_gpt_token_id_bounds_check(ctx: DeviceContext) raises:
+    var cfg = GPTConfig(block_size=4, vocab_size=8, n_layer=1, n_head=2, n_embd=8, dropout=0.0, bias=False)
+    var gpt = GPT.create(ctx, cfg, batch_size=1, seq_len=2)
+    var bad_idx = List[Int32]()
+    bad_idx.append(0)
+    bad_idx.append(8)  # >= vocab_size
+    var raised = False
+    try:
+        var _ = gpt.forward(ctx, bad_idx, List[Int32](), False, 0)
+    except:
+        raised = True
+    if not raised:
+        raise Error("Expected error for out-of-range token ID in idx")
+
+    var ok_idx = List[Int32]()
+    ok_idx.append(0)
+    ok_idx.append(1)
+    var bad_tgt = List[Int32]()
+    bad_tgt.append(0)
+    bad_tgt.append(-1)  # < 0
+    raised = False
+    try:
+        var _ = gpt.forward(ctx, ok_idx, bad_tgt, False, 0)
+    except:
+        raised = True
+    if not raised:
+        raise Error("Expected error for out-of-range token ID in targets")
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_gpt_bounds_check(ctx)
+    test_gpt_token_id_bounds_check(ctx)
     test_gpt_finite_diff(ctx)
     test_gpt_weight_tying(ctx)
     print("test_model PASSED!")

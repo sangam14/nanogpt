@@ -521,6 +521,16 @@ struct GPT(Movable):
         ctx: DeviceContext, config: GPTConfig, batch_size: Int, seq_len: Int
     ) raises -> GPT:
         """Allocate all GPU buffers for parameters, gradients, and activations."""
+        if (
+            batch_size <= 0
+            or seq_len <= 0
+            or config.block_size <= 0
+            or config.vocab_size <= 0
+            or config.n_layer <= 0
+            or config.n_head <= 0
+            or config.n_embd <= 0
+        ):
+            raise Error("GPT.create: all model/batch dimensions must be > 0")
         if config.n_embd % config.n_head != 0:
             raise Error("GPTConfig: n_embd must be divisible by n_head")
         if seq_len > config.block_size:
@@ -661,6 +671,13 @@ struct GPT(Movable):
         var H = self.config.n_head
         var hs = C // H
         var V = self.config.vocab_size
+        for k in range(len(idx)):
+            if idx[k] < 0 or Int(idx[k]) >= V:
+                raise Error("GPT.forward: token ID in idx out of range [0, vocab_size)")
+        if len(targets) > 0:
+            for k in range(len(targets)):
+                if targets[k] < 0 or Int(targets[k]) >= V:
+                    raise Error("GPT.forward: token ID in targets out of range [0, vocab_size)")
         var scale = Float32(1.0) / sqrt(Float32(hs))
         var has_bias = self.config.bias
         var drop_p = self.config.dropout

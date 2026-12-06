@@ -105,10 +105,10 @@ def generate_tokens(
             window.append(seq[i])
 
         var _ = gpt.forward(ctx, window, List[Int32](), False, 0)
-        var logits_h = gpt.logits.to_host(ctx)
         var last_row_offset = (len(window) - 1) * V
+        var last_row = gpt.logits.slice_to_host(ctx, last_row_offset, V)
         var next_tok = _sample_next_token(
-            logits_h, last_row_offset, V, temperature, top_k, rng
+            last_row, 0, V, temperature, top_k, rng
         )
         seq.append(next_tok)
     return seq^
@@ -148,17 +148,14 @@ def main() raises:
         i += 2
 
     var ctx = DeviceContext()
-    var loaded = load_checkpoint(ctx, ckpt_path, batch_size=1, seq_len=1)
-    # Re-create with full block_size capacity for autoregressive generation
-    var cfg = loaded[0].config.copy()
-    var full_loaded = load_checkpoint(ctx, ckpt_path, batch_size=1, seq_len=cfg.block_size)
+    var loaded = load_checkpoint(ctx, ckpt_path, batch_size=1, seq_len=0)
 
     var prompt_ids = List[Int32]()
     if meta_path != "":
         var tok = CharTokenizer.load(meta_path)
         prompt_ids = tok.encode(prompt_text)
         var out_ids = generate_tokens(
-            ctx, full_loaded[0], prompt_ids, max_new_tokens, temperature, top_k, seed
+            ctx, loaded[0], prompt_ids, max_new_tokens, temperature, top_k, seed
         )
         print(tok.decode(out_ids))
     else:
@@ -168,7 +165,7 @@ def main() raises:
                 if s.byte_length() > 0:
                     prompt_ids.append(Int32(atol(s)))
         var out_ids = generate_tokens(
-            ctx, full_loaded[0], prompt_ids, max_new_tokens, temperature, top_k, seed
+            ctx, loaded[0], prompt_ids, max_new_tokens, temperature, top_k, seed
         )
         var out_line = String("")
         for k in range(len(out_ids)):
