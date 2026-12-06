@@ -1,6 +1,7 @@
 from max.gpu.host import DeviceBuffer, DeviceContext
 from nanogpt.tensor import GpuTensor
 from nanogpt.data import PackedDataset, PrefetchLoader
+from nanogpt.bpe import BPETokenizer
 from nanogpt.kernels.attention import doc_causal_softmax_fwd, doc_causal_softmax_bwd
 
 
@@ -72,8 +73,33 @@ def test_doc_causal_softmax(ctx: DeviceContext) raises:
         raise Error("doc_causal_softmax_fwd within-doc weights wrong")
 
 
+def test_bpe_train_encode_decode_save_load() raises:
+    var corpus = String("aaabdaaabac aaabdaaabac aaabdaaabac")
+    var tok = BPETokenizer.train(corpus, vocab_size=260)
+    if tok.vocab_size() != 260:
+        raise Error("Expected vocab_size 260, got " + String(tok.vocab_size()))
+    var ids = tok.encode("aaabdaaabac")
+    # Compression: 11 bytes should compress to fewer tokens (e.g. 5 or 6)
+    if len(ids) >= 11:
+        raise Error("Expected BPE compression, got len=" + String(len(ids)))
+    var dec = tok.decode(ids)
+    if dec != "aaabdaaabac":
+        raise Error("BPE decode mismatch: " + dec)
+
+    var bpe_path = "/tmp/test_bpe.model"
+    tok.save(bpe_path)
+    var loaded = BPETokenizer.load(bpe_path)
+    var ids2 = loaded.encode("aaabdaaabac")
+    if len(ids2) != len(ids):
+        raise Error("Loaded BPE encode length mismatch")
+    for i in range(len(ids)):
+        if ids2[i] != ids[i]:
+            raise Error("Loaded BPE encode mismatch at " + String(i))
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_packed_dataset_and_prefetch()
     test_doc_causal_softmax(ctx)
+    test_bpe_train_encode_decode_save_load()
     print("test_dataloader_bpe PASSED!")
