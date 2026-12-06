@@ -17,7 +17,13 @@ from nanogpt.kernels.elementwise import (
     dropout_bwd,
 )
 from nanogpt.kernels.layernorm import layernorm_fwd, layernorm_bwd
-from nanogpt.kernels.attention import causal_softmax_fwd, causal_softmax_bwd
+from nanogpt.kernels.attention import (
+    causal_softmax_fwd,
+    causal_softmax_bwd,
+    doc_causal_softmax_fwd,
+    doc_causal_softmax_bwd,
+)
+from nanogpt.kernels.rope import rope_fwd, rope_bwd
 from nanogpt.kernels.embedding import embedding_fwd, embedding_bwd
 from nanogpt.kernels.loss import cross_entropy_fwd_bwd_inplace
 
@@ -425,6 +431,8 @@ struct GPT(Movable):
     var grads: GPTParameters
     var idx_gpu: DeviceBuffer[DType.int32]
     var targets_gpu: DeviceBuffer[DType.int32]
+    var doc_ids_gpu: DeviceBuffer[DType.int32]
+    var use_doc_mask: Bool
     var emb_raw: GpuTensor
     var emb_drop: GpuTensor
     var emb_drop_mask: GpuTensor
@@ -458,6 +466,7 @@ struct GPT(Movable):
         var grads: GPTParameters,
         var idx_gpu: DeviceBuffer[DType.int32],
         var targets_gpu: DeviceBuffer[DType.int32],
+        var doc_ids_gpu: DeviceBuffer[DType.int32],
         var emb_raw: GpuTensor,
         var emb_drop: GpuTensor,
         var emb_drop_mask: GpuTensor,
@@ -489,6 +498,8 @@ struct GPT(Movable):
         self.grads = grads^
         self.idx_gpu = idx_gpu^
         self.targets_gpu = targets_gpu^
+        self.doc_ids_gpu = doc_ids_gpu^
+        self.use_doc_mask = False
         self.emb_raw = emb_raw^
         self.emb_drop = emb_drop^
         self.emb_drop_mask = emb_drop_mask^
@@ -548,6 +559,7 @@ struct GPT(Movable):
             seq_len,
             GPTParameters.zeros(ctx, config),
             GPTParameters.zeros(ctx, config),
+            ctx.enqueue_create_buffer[DType.int32](BT),
             ctx.enqueue_create_buffer[DType.int32](BT),
             ctx.enqueue_create_buffer[DType.int32](BT),
             GpuTensor.zeros(ctx, BT, C),
@@ -646,6 +658,7 @@ struct GPT(Movable):
         targets: List[Int32],
         train_mode: Bool,
         seed: UInt64,
+        doc_ids: List[Int32] = List[Int32](),
     ) raises -> Float32:
         """Run GPT forward pass. Returns mean cross-entropy loss if `len(targets) > 0`, else 0.0."""
         var B = self.batch_size
@@ -684,7 +697,22 @@ struct GPT(Movable):
         var drop_p = self.config.dropout
 
         _upload_int32(ctx, idx, self.idx_gpu)
-        embedding_fwd(ctx, self.idx_gpu, self.params.wte, self.params.wpe, self.emb_raw, B, T, C)
+        self.use_doc_mask = len(doc_ids) > 0
+        if self.use_doc_mask:
+            if len(doc_ids) != BT:
+                raise Error("GPT.forward: doc_ids length must match idx length")
+            _upload_int32(ctx, doc_ids, self.doc_ids_gpu)
+        embedding_fwd(
+            ctx,
+            self.idx_gpu,
+            self.params.wte,
+            self.params.wpe,
+            self.emb_raw,
+            B,
+            T,
+            C,
+            not self.config.use_rope,
+        )
         dropout_fwd(
             ctx, self.emb_raw, self.emb_drop, self.emb_drop_mask, drop_p, seed + 1, train_mode
         )
@@ -739,6 +767,10 @@ struct GPT(Movable):
                 grid_dim=ceildiv(BT * C, MODEL_BLOCK),
                 block_dim=MODEL_BLOCK,
             )
+            # 3b. Optional RoPE rotation on Q and K
+            if self.config.use_rope:
+                rope_fwd(ctx, self.blocks_act[l].q, B, H, T, hs, 0, self.config.rope_theta)
+                rope_fwd(ctx, self.blocks_act[l].k, B, H, T, hs, 0, self.config.rope_theta)
             # 4. Attention scores = Q @ K^T: [B*H, T, hs] @ [B*H, T, hs]^T -> [B*H, T, T] (shared d_att_scores scratch)
             matmul_nt(
                 ctx,
@@ -750,16 +782,28 @@ struct GPT(Movable):
                 hs,
                 B * H,
             )
-            # 5. Causal scaled softmax + attention dropout
-            causal_softmax_fwd(
-                ctx,
-                self.d_att_scores,
-                self.blocks_act[l].att_probs,
-                B,
-                H,
-                T,
-                scale,
-            )
+            # 5. Causal scaled softmax (optionally document-masked) + attention dropout
+            if self.use_doc_mask:
+                doc_causal_softmax_fwd(
+                    ctx,
+                    self.d_att_scores,
+                    self.blocks_act[l].att_probs,
+                    self.doc_ids_gpu,
+                    B,
+                    H,
+                    T,
+                    scale,
+                )
+            else:
+                causal_softmax_fwd(
+                    ctx,
+                    self.d_att_scores,
+                    self.blocks_act[l].att_probs,
+                    B,
+                    H,
+                    T,
+                    scale,
+                )
             dropout_fwd(
                 ctx,
                 self.blocks_act[l].att_probs,
@@ -1082,16 +1126,29 @@ struct GPT(Movable):
                 self.d_att_probs,
                 drop_p,
             )
-            causal_softmax_bwd(
-                ctx,
-                self.d_att_probs,
-                self.blocks_act[l].att_probs,
-                self.d_att_scores,
-                B,
-                H,
-                T,
-                scale,
-            )
+            if self.use_doc_mask:
+                doc_causal_softmax_bwd(
+                    ctx,
+                    self.d_att_probs,
+                    self.blocks_act[l].att_probs,
+                    self.d_att_scores,
+                    self.doc_ids_gpu,
+                    B,
+                    H,
+                    T,
+                    scale,
+                )
+            else:
+                causal_softmax_bwd(
+                    ctx,
+                    self.d_att_probs,
+                    self.blocks_act[l].att_probs,
+                    self.d_att_scores,
+                    B,
+                    H,
+                    T,
+                    scale,
+                )
 
             # att_scores = Q @ K^T -> dQ = d_att_scores @ K, dK = d_att_scores^T @ Q
             matmul_nn(
@@ -1115,6 +1172,9 @@ struct GPT(Movable):
                 B * H,
                 False,
             )
+            if self.config.use_rope:
+                rope_bwd(ctx, self.d_q, B, H, T, hs, 0, self.config.rope_theta)
+                rope_bwd(ctx, self.d_k, B, H, T, hs, 0, self.config.rope_theta)
 
             # Merge dQ, dK, dV -> dqkv [BT, 3*C]
             ctx.enqueue_function[_qkv_merge_grad_kernel](
@@ -1199,5 +1259,6 @@ struct GPT(Movable):
             B,
             T,
             C,
+            not self.config.use_rope,
         )
         ctx.synchronize()

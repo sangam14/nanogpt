@@ -18,6 +18,12 @@ struct GPTConfig(Copyable, Movable):
     """Dropout probability during training (0.0 disables dropout)."""
     var bias: Bool
     """Whether Linear and LayerNorm layers include bias parameters."""
+    var use_rope: Bool
+    """Use Rotary Position Embeddings (RoPE) instead of learned wpe."""
+    var rope_theta: Float32
+    """Base frequency for RoPE."""
+    var mtp_n: Int
+    """Number of future tokens predicted per position (1 = standard NTP)."""
 
     def __init__(
         out self,
@@ -28,6 +34,9 @@ struct GPTConfig(Copyable, Movable):
         n_embd: Int = 768,
         dropout: Float32 = 0.0,
         bias: Bool = True,
+        use_rope: Bool = False,
+        rope_theta: Float32 = 10000.0,
+        mtp_n: Int = 1,
     ):
         self.block_size = block_size
         self.vocab_size = vocab_size
@@ -36,6 +45,9 @@ struct GPTConfig(Copyable, Movable):
         self.n_embd = n_embd
         self.dropout = dropout
         self.bias = bias
+        self.use_rope = use_rope
+        self.rope_theta = rope_theta
+        self.mtp_n = mtp_n
 
     @staticmethod
     def shakespeare_char_default() -> GPTConfig:

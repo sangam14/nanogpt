@@ -20,7 +20,9 @@ from nanogpt.tensor import GpuTensor
 comptime EMB_BLOCK = 256
 
 
-def _embedding_fwd_kernel(
+def _embedding_fwd_kernel[
+    use_wpe: Bool
+](
     idx: Pointer[Int32, ImmutAnyOrigin],
     wte: Pointer[Float32, ImmutAnyOrigin],
     wpe: Pointer[Float32, ImmutAnyOrigin],
@@ -39,12 +41,15 @@ def _embedding_fwd_kernel(
         var bt = gid // c_i
         var t = bt % t_i
         var tok = Int(idx[unsafe_offset=bt])
-        out_ptr[unsafe_offset=gid] = (
-            wte[unsafe_offset = tok * c_i + c] + wpe[unsafe_offset = t * c_i + c]
-        )
+        var val = wte[unsafe_offset = tok * c_i + c]
+        comptime if use_wpe:
+            val += wpe[unsafe_offset = t * c_i + c]
+        out_ptr[unsafe_offset=gid] = val
 
 
-def _embedding_bwd_kernel(
+def _embedding_bwd_kernel[
+    use_wpe: Bool
+](
     idx: Pointer[Int32, ImmutAnyOrigin],
     dout: Pointer[Float32, ImmutAnyOrigin],
     dwte: Pointer[Float32, MutAnyOrigin],
@@ -65,9 +70,10 @@ def _embedding_bwd_kernel(
             dwte[unsafe_offset = tok * c_i + c] = (
                 dwte[unsafe_offset = tok * c_i + c] + g
             )
-            dwpe[unsafe_offset = t * c_i + c] = (
-                dwpe[unsafe_offset = t * c_i + c] + g
-            )
+            comptime if use_wpe:
+                dwpe[unsafe_offset = t * c_i + c] = (
+                    dwpe[unsafe_offset = t * c_i + c] + g
+                )
 
 
 def embedding_fwd(
@@ -79,20 +85,34 @@ def embedding_fwd(
     B: Int,
     T: Int,
     C: Int,
+    use_wpe: Bool = True,
 ) raises:
-    """Compute token + positional embeddings `out[B, T, C]` on Metal GPU."""
+    """Compute token (+ optional positional) embeddings `out[B, T, C]` on Metal GPU."""
     var total = B * T * C
-    ctx.enqueue_function[_embedding_fwd_kernel](
-        idx_gpu,
-        wte.device_buffer,
-        wpe.device_buffer,
-        out.device_buffer,
-        Int32(B),
-        Int32(T),
-        Int32(C),
-        grid_dim=ceildiv(total, EMB_BLOCK),
-        block_dim=EMB_BLOCK,
-    )
+    if use_wpe:
+        ctx.enqueue_function[_embedding_fwd_kernel[True]](
+            idx_gpu,
+            wte.device_buffer,
+            wpe.device_buffer,
+            out.device_buffer,
+            Int32(B),
+            Int32(T),
+            Int32(C),
+            grid_dim=ceildiv(total, EMB_BLOCK),
+            block_dim=EMB_BLOCK,
+        )
+    else:
+        ctx.enqueue_function[_embedding_fwd_kernel[False]](
+            idx_gpu,
+            wte.device_buffer,
+            wpe.device_buffer,
+            out.device_buffer,
+            Int32(B),
+            Int32(T),
+            Int32(C),
+            grid_dim=ceildiv(total, EMB_BLOCK),
+            block_dim=EMB_BLOCK,
+        )
 
 
 def embedding_bwd(
@@ -104,16 +124,30 @@ def embedding_bwd(
     B: Int,
     T: Int,
     C: Int,
+    use_wpe: Bool = True,
 ) raises:
-    """Accumulate embedding gradients into `dwte` and `dwpe` race-free."""
-    ctx.enqueue_function[_embedding_bwd_kernel](
-        idx_gpu,
-        dout.device_buffer,
-        dwte.device_buffer,
-        dwpe.device_buffer,
-        Int32(B * T),
-        Int32(T),
-        Int32(C),
-        grid_dim=ceildiv(C, EMB_BLOCK),
-        block_dim=EMB_BLOCK,
-    )
+    """Accumulate embedding gradients into `dwte` (and `dwpe` if `use_wpe`) race-free."""
+    if use_wpe:
+        ctx.enqueue_function[_embedding_bwd_kernel[True]](
+            idx_gpu,
+            dout.device_buffer,
+            dwte.device_buffer,
+            dwpe.device_buffer,
+            Int32(B * T),
+            Int32(T),
+            Int32(C),
+            grid_dim=ceildiv(C, EMB_BLOCK),
+            block_dim=EMB_BLOCK,
+        )
+    else:
+        ctx.enqueue_function[_embedding_bwd_kernel[False]](
+            idx_gpu,
+            dout.device_buffer,
+            dwte.device_buffer,
+            dwpe.device_buffer,
+            Int32(B * T),
+            Int32(T),
+            Int32(C),
+            grid_dim=ceildiv(C, EMB_BLOCK),
+            block_dim=EMB_BLOCK,
+        )
