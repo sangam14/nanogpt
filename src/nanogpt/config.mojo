@@ -64,6 +64,69 @@ struct GPTConfig(Copyable, Movable):
         )
 
 
+struct ViTConfig(Copyable, Movable):
+    """Hyperparameters defining a Vision Transformer (ViT) image classifier."""
+
+    var img_size: Int
+    var patch_size: Int
+    var in_chans: Int
+    var num_classes: Int
+    var n_layer: Int
+    var n_head: Int
+    var n_embd: Int
+    var dropout: Float32
+    var bias: Bool
+
+    def __init__(
+        out self,
+        img_size: Int = 32,
+        patch_size: Int = 4,
+        in_chans: Int = 3,
+        num_classes: Int = 10,
+        n_layer: Int = 4,
+        n_head: Int = 4,
+        n_embd: Int = 128,
+        dropout: Float32 = 0.1,
+        bias: Bool = True,
+    ):
+        self.img_size = img_size
+        self.patch_size = patch_size
+        self.in_chans = in_chans
+        self.num_classes = num_classes
+        self.n_layer = n_layer
+        self.n_head = n_head
+        self.n_embd = n_embd
+        self.dropout = dropout
+        self.bias = bias
+
+    def num_patches(self) -> Int:
+        var grid = self.img_size // self.patch_size
+        return grid * grid
+
+    def seq_len(self) -> Int:
+        """Sequence length = 1 ([CLS] token) + num_patches()."""
+        return 1 + self.num_patches()
+
+    def patch_dim(self) -> Int:
+        """Flattened pixel dimension per patch: patch_size * patch_size * in_chans."""
+        return self.patch_size * self.patch_size * self.in_chans
+
+    @staticmethod
+    def cifar10_default() -> ViTConfig:
+        """Compact ViT config for CIFAR-10 (32x32 RGB, 4x4 patches -> 65 tokens)."""
+        return ViTConfig(
+            img_size=32,
+            patch_size=4,
+            in_chans=3,
+            num_classes=10,
+            n_layer=4,
+            n_head=4,
+            n_embd=128,
+            dropout=0.1,
+            bias=True,
+        )
+
+
 struct TrainConfig(Copyable, Movable):
     """Hyperparameters for the AdamW + cosine-decay training loop."""
 

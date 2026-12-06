@@ -166,3 +166,80 @@ struct CharTokenizer(Movable):
                 raise Error("CharTokenizer.decode: token ID out of range: " + String(id_val))
             out_str += self.itos[id_val]
         return out_str
+
+
+struct ImageDataset(Movable):
+    """In-memory uint8 RGB image dataset + uint8 class labels (e.g. CIFAR-10)."""
+
+    var images: List[UInt8]
+    var labels: List[Int32]
+    var img_size: Int
+    var in_chans: Int
+    var img_bytes: Int
+
+    def __init__(
+        out self,
+        var images: List[UInt8],
+        var labels: List[Int32],
+        img_size: Int,
+        in_chans: Int,
+    ):
+        self.images = images^
+        self.labels = labels^
+        self.img_size = img_size
+        self.in_chans = in_chans
+        self.img_bytes = img_size * img_size * in_chans
+
+    @staticmethod
+    def load(
+        images_path: String, labels_path: String, img_size: Int, in_chans: Int
+    ) raises -> ImageDataset:
+        var raw_imgs: List[UInt8]
+        with open(images_path, "r") as f:
+            raw_imgs = f.read_bytes()
+        var raw_lbls: List[UInt8]
+        with open(labels_path, "r") as f:
+            raw_lbls = f.read_bytes()
+
+        var img_bytes = img_size * img_size * in_chans
+        if len(raw_imgs) != len(raw_lbls) * img_bytes:
+            raise Error("ImageDataset.load: image/label byte count mismatch")
+
+        var labels = List[Int32](capacity=len(raw_lbls))
+        for i in range(len(raw_lbls)):
+            labels.append(Int32(raw_lbls[i]))
+        return ImageDataset(raw_imgs^, labels^, img_size, in_chans)
+
+    def num_images(self) -> Int:
+        return len(self.labels)
+
+    def get_batch(
+        self, batch_size: Int, mut rng_state: UInt64
+    ) raises -> Tuple[List[Float32], List[Int32]]:
+        """Sample `batch_size` random images normalized to `[-1, 1]` and labels."""
+        var n = len(self.labels)
+        if n == 0:
+            raise Error("ImageDataset.get_batch: empty dataset")
+        var x = List[Float32](capacity=batch_size * self.img_bytes)
+        var y = List[Int32](capacity=batch_size)
+        for _ in range(batch_size):
+            var idx = Int(_xorshift64(rng_state) % UInt64(n))
+            var base = idx * self.img_bytes
+            for p in range(self.img_bytes):
+                x.append(Float32(self.images[base + p]) / Float32(127.5) - Float32(1.0))
+            y.append(self.labels[idx])
+        return (x^, y^)
+
+    def get_slice(
+        self, start: Int, count: Int
+    ) raises -> Tuple[List[Float32], List[Int32]]:
+        """Return `count` consecutive images normalized to `[-1, 1]` from `start`."""
+        var x = List[Float32](capacity=count * self.img_bytes)
+        var y = List[Int32](capacity=count)
+        for i in range(count):
+            var idx = start + i
+            var base = idx * self.img_bytes
+            for p in range(self.img_bytes):
+                x.append(Float32(self.images[base + p]) / Float32(127.5) - Float32(1.0))
+            y.append(self.labels[idx])
+        return (x^, y^)
