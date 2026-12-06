@@ -8,7 +8,7 @@ from `nanogpt`, replacing token embeddings + causal softmax with:
   4. `[CLS]` token pooling + linear classification head
 """
 
-from std.math import ceildiv, sqrt
+from std.math import ceildiv, exp, sqrt
 from max.gpu.host import DeviceBuffer, DeviceContext
 from nanogpt.config import GPTConfig, ViTConfig, TrainConfig
 from nanogpt.tensor import GpuTensor
@@ -678,6 +678,31 @@ struct ViT(Movable):
         ctx.synchronize()
         var loss = cross_entropy_fwd_bwd_inplace(ctx, self.logits, self.labels_gpu, B, 1, K)
         return (loss, correct)
+
+    def predict_probs(
+        mut self, ctx: DeviceContext, imgs: List[Float32]
+    ) raises -> Tuple[List[Int], List[Float32]]:
+        """Run inference on `imgs` and return `(predicted_classes, top_confidences)`."""
+        var B = self.batch_size
+        var K = self.config.num_classes
+        self._run_forward_logits(ctx, imgs, False, 0)
+        var logits_h = self.logits.to_host(ctx)
+        var preds = List[Int](capacity=B)
+        var confs = List[Float32](capacity=B)
+        for b in range(B):
+            var base = b * K
+            var max_v = logits_h[base]
+            var best_k = 0
+            for k in range(1, K):
+                if logits_h[base + k] > max_v:
+                    max_v = logits_h[base + k]
+                    best_k = k
+            var sum_exp = Float32(0.0)
+            for k in range(K):
+                sum_exp += exp(logits_h[base + k] - max_v)
+            preds.append(best_k)
+            confs.append(Float32(1.0) / sum_exp)  # exp(0) / sum_exp
+        return (preds^, confs^)
 
     def backward(mut self, ctx: DeviceContext) raises:
         """Run explicit ViT backward pass, accumulating into `self.grads`."""

@@ -45,6 +45,7 @@ def main() raises:
     var lr = Float32(1e-3)
     var eval_interval = 100
     var eval_batches = 25
+    var predict_n = 0
 
     var args = argv()
     var i = 1
@@ -73,6 +74,8 @@ def main() raises:
             eval_interval = atol(val)
         elif flag == "--eval-batches":
             eval_batches = atol(val)
+        elif flag == "--predict":
+            predict_n = atol(val)
         i += 2
 
     if max_iters <= 0 or batch_size <= 0 or eval_interval <= 0:
@@ -161,4 +164,40 @@ def main() raises:
                 + " test_acc="
                 + String(ev[1] * 100.0)
                 + "%"
+            )
+
+    if predict_n > 0:
+        var names = List[String]()
+        names.append("airplane")
+        names.append("automobile")
+        names.append("bird")
+        names.append("cat")
+        names.append("deer")
+        names.append("dog")
+        names.append("frog")
+        names.append("horse")
+        names.append("ship")
+        names.append("truck")
+
+        var batch = test_ds.get_slice(0, batch_size)
+        var pred_res = vit.predict_probs(ctx, batch[0])
+        var show_n = min(predict_n, batch_size)
+        print("\nSample CIFAR-10 test image predictions:")
+        for idx in range(show_n):
+            var p = pred_res[0][idx]
+            var c = Int(pred_res[1][idx] * 100.0)
+            var actual = Int(batch[1][idx])
+            var mark = "OK" if p == actual else "MISS"
+            print(
+                "  img["
+                + String(idx)
+                + "]: pred="
+                + names[p]
+                + " ("
+                + String(c)
+                + "%) | actual="
+                + names[actual]
+                + " ["
+                + mark
+                + "]"
             )
