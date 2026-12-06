@@ -42,7 +42,7 @@ done
 # Prepare train.bin, val.bin, and meta.json
 python3 data/shakespeare_char/prepare.py
 
-# Train on Metal GPU
+# Train on Metal GPU (or resume with --resume ckpt_shakespeare.ckpt)
 pixi run mojo -I src src/nanogpt/train.mojo \
   --data-dir data/shakespeare_char \
   --max-iters 500 \
@@ -74,6 +74,8 @@ python3 scripts/tokenize.py --decode "$OUT"
 
 ```bash
 pixi run mojo -I src src/nanogpt/bench.mojo --batch-size 8 --block-size 128 --iters 10
+# Or benchmark a saved checkpoint:
+pixi run mojo -I src src/nanogpt/bench.mojo --ckpt ckpt_shakespeare.ckpt --batch-size 4 --block-size 128 --iters 10
 ```
 
 ### 5. Train Vision Transformer (ViT) on CIFAR-10

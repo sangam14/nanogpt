@@ -9,20 +9,20 @@ Mojo's `max.gpu` package compiles standard Mojo `def` functions directly to Appl
 - **`enqueue_function[kernel](...)`**: Asynchronously dispatches a Mojo kernel with `grid_dim` (number of threadgroups) and `block_dim` (threads per threadgroup).
 - **`Pointer[Float32, ...]`**: Kernel arguments pass `DeviceBuffer` directly as `Pointer[Float32, ImmutAnyOrigin]` (read-only) or `Pointer[Float32, MutAnyOrigin]` (read-write), indexed with `ptr[unsafe_offset=idx]`. Integer dimensions are passed as `Int32` (since platform-dependent `Int` is not `DevicePassable`).
 
-## 2. Tiled Matrix Multiplication (`kernels/matmul.mojo`)
+## 2. Register-Blocked Tiled Matrix Multiplication (`kernels/matmul.mojo`)
 
 Matrix multiplication is the dominant cost in Transformers (`c_attn`, `Q @ K^T`, `probs @ V`, `c_proj`, `mlp_fc`, `mlp_proj`, `lm_head`).
 
 In [matmul.mojo](../src/nanogpt/kernels/matmul.mojo), all three transpose combinations (`NN`, `NT`, `TN`) share one compile-time-parameterized kernel `_matmul_kernel[trans_a, trans_b, accumulate]`:
 
 ```text
-Grid:  (ceildiv(N, 16), ceildiv(M, 16), batch)
-Block: (16, 16, 1)  -> 256 threads per threadgroup
+Grid:  (ceildiv(N, 32), ceildiv(M, 32), batch)
+Block: (16, 16, 1)  -> 256 threads per threadgroup, 2x2 outputs per thread
 ```
 
-1. **Threadgroup (Shared) Memory**: Each threadgroup allocates two `16x16` tiles (`tile_a`, `tile_b`) using `stack_allocation[256, Float32, address_space=AddressSpace.SHARED]()`.
-2. **Cooperative Load + Zero-Padding**: Each thread loads one element of `A` and one element of `B` into shared memory. If `row >= M`, `col >= N`, or `k >= K` (non-multiple dimensions like `vocab_size=65`), it writes `0.0` so the inner dot-product loop needs no branches.
-3. **Barrier Synchronization**: `barrier()` ensures all 256 threads finish loading before any thread reads from `tile_a` / `tile_b`, and again before overwriting the tiles on the next `K` step.
+1. **Threadgroup (Shared) Memory**: Each threadgroup allocates `tile_a[32, 16]` and `tile_b[16, 32]` (`4 KB` total) using `stack_allocation[..., address_space=AddressSpace.SHARED]()`.
+2. **Cooperative Load + Zero-Padding**: Each thread loads 2 elements of `A` and 2 elements of `B` per `K`-tile (`BK = 16`). Out-of-bounds loads (e.g. `vocab_size=65`) are zero-padded so the inner loop needs no branches.
+3. **2×2 Register Blocking & Barriers**: `barrier()` ensures all 256 threads finish loading before each thread accumulates its 4 register outputs (`acc00`, `acc01`, `acc10`, `acc11`), halving barrier overhead and global memory traffic compared to `16×16` tiling.
 
 ## 3. Row-Wise Reductions (`layernorm.mojo`, `attention.mojo`, `loss.mojo`)
 

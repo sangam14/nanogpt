@@ -8,10 +8,13 @@ This repository is a from-scratch rewrite of [karpathy/nanoGPT](https://github.c
 |---|---|---|
 | `data/shakespeare_char/prepare.py` | [prepare.py](../data/shakespeare_char/prepare.py) | Downloads TinyShakespeare, writes `train.bin`, `val.bin` (`uint16`), `meta.json` |
 | `data/openwebtext/prepare.py` | [prepare.py](../data/gpt2/prepare.py) | Offline `tiktoken` GPT-2 BPE binary dataset prep |
-| `model.py` (`GPTConfig`) | [config.mojo](../src/nanogpt/config.mojo) | `GPTConfig` & `TrainConfig` hyperparameters |
+| — | [prepare.py](../data/cifar10/prepare.py) | Exports HuggingFace `uoft-cs/cifar10` to binary images & labels for ViT |
+| `model.py` (`GPTConfig`) | [config.mojo](../src/nanogpt/config.mojo) | `GPTConfig`, `ViTConfig`, & `TrainConfig` hyperparameters |
 | PyTorch `Tensor` | [tensor.mojo](../src/nanogpt/tensor.mojo) | `GpuTensor` wrapping Metal `DeviceBuffer[DType.float32]` |
 | `model.py` (`GPT`) | [model.mojo](../src/nanogpt/model.mojo) | `GPTParameters`, `BlockActivations`, explicit `forward()` & `backward()` |
+| — | [vit.mojo](../src/nanogpt/vit.mojo) | `ViT` image classifier reusing `BlockTensors`, `BlockActivations`, & kernels |
 | `train.py` | [train.mojo](../src/nanogpt/train.mojo) | `AdamWState`, cosine LR decay, grad clipping, eval & checkpointing |
+| — | [train_vit.mojo](../src/nanogpt/train_vit.mojo) | CIFAR-10 training & top-1 accuracy evaluation CLI for `ViT` |
 | `sample.py` | [sample.mojo](../src/nanogpt/sample.mojo) | Autoregressive generation with `temperature` and `top_k` |
 | `bench.py` | [bench.mojo](../src/nanogpt/bench.mojo) | Step timing (`ms/iter`) and throughput (`tok/s`) |
 | `GPT2.from_pretrained` | [export_gpt2.py](../scripts/export_gpt2.py) | Exports HuggingFace GPT-2 weights to `NGPT` binary format |
@@ -45,7 +48,8 @@ flowchart TD
 Instead of building a dynamic autograd graph per step, `GPT` pre-allocates:
 1. `params: GPTParameters` — all weights on the Metal GPU.
 2. `grads: GPTParameters` — matching gradient buffers on the Metal GPU.
-3. `blocks_act: List[BlockActivations]` — static intermediate buffers (`ln1_mean`, `ln1_rstd`, `q`, `k`, `v`, `att_probs`, `mlp_fc`, dropout masks, etc.).
+3. `blocks_act: List[BlockActivations]` — per-layer intermediates needed in `backward()` (`ln1_out`, `q`, `k`, `v`, `att_probs`, `mlp_fc`, `mlp_gelu`, dropout masks), while transient intermediates (`qkv`, `att_scores`, `att_out_heads`, `proj_out`, `mlp_proj`) live as single shared scratch buffers on `GPT` / `ViT`.
+4. `logits` — shared in-place for `cross_entropy_fwd_bwd_inplace`, which overwrites `logits` with `dlogits` directly without extra `[B*T, V]` allocations.
 
 During training, **zero GPU memory is allocated inside the inner step loop**. Every forward intermediate needed for the chain rule is already sitting in `blocks_act[l]`, and `GPT.backward()` walks the layers in reverse (`n_layer - 1` down to `0`).
 
