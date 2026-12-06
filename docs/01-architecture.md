@@ -13,10 +13,12 @@ This repository is a from-scratch rewrite of [karpathy/nanoGPT](https://github.c
 | PyTorch `Tensor` | [tensor.mojo](../src/nanogpt/tensor.mojo) | `GpuTensor` wrapping Metal `DeviceBuffer[DType.float32]` |
 | `model.py` (`GPT`) | [model.mojo](../src/nanogpt/model.mojo) | `GPTParameters`, `BlockActivations`, explicit `forward()` & `backward()` |
 | — | [vit.mojo](../src/nanogpt/vit.mojo) | `ViT` image classifier reusing `BlockTensors`, `BlockActivations`, & kernels |
-| `train.py` | [train.mojo](../src/nanogpt/train.mojo) | `AdamWState`, cosine LR decay, grad clipping, eval & checkpointing |
-| — | [train_vit.mojo](../src/nanogpt/train_vit.mojo) | CIFAR-10 training & top-1 accuracy evaluation CLI for `ViT` |
-| `sample.py` | [sample.mojo](../src/nanogpt/sample.mojo) | Autoregressive generation with `temperature` and `top_k` |
-| `bench.py` | [bench.mojo](../src/nanogpt/bench.mojo) | Step timing (`ms/iter`) and throughput (`tok/s`) |
+| — | [cli.mojo](../src/nanogpt/cli.mojo), [cli_args.mojo](../src/nanogpt/cli_args.mojo) | Unified CLI dispatcher (`train`, `eval`, `sample`, `bench`) + shared arg/data helpers |
+| `train.py` | [train.mojo](../src/nanogpt/train.mojo) | `AdamWState`, cosine LR, `--packed`/`--use-rope`, routing LM/Vision `--arch` |
+| — | [train_vit.mojo](../src/nanogpt/train_vit.mojo), [train_mtp.mojo](../src/nanogpt/train_mtp.mojo) | CIFAR-10 Vision (`vit`, `mixer`, `resnet`, `dit`) & MTP+RoPE trainers |
+| `sample.py` | [sample.mojo](../src/nanogpt/sample.mojo), [speculative.mojo](../src/nanogpt/speculative.mojo) | Autoregressive generation (KV cache, temperature, top-k, speculative decoding) |
+| `bench.py` | [bench.mojo](../src/nanogpt/bench.mojo), [bench_architectures.mojo](../src/nanogpt/bench_architectures.mojo) | Metal GPU step timing (`ms/step`, `tok/s`, `img/s`) on real prepared datasets |
+| — | [architectures/](../src/nanogpt/architectures/__init__.mojo), [attention_variants.mojo](../src/nanogpt/kernels/attention_variants.mojo) | `MLP-Mixer`, `RNN`, `LSTM`, `ResNet`, `DiT`, `MoE`, `Mamba` + `GQA/Cross/Sparse/Linear/MLA` |
 | `GPT2.from_pretrained` | [export_gpt2.py](../scripts/export_gpt2.py) | Exports HuggingFace GPT-2 weights to `NGPT` binary format |
 
 ## Transformer Data Flow & Tensor Shapes

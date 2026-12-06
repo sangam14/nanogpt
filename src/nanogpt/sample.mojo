@@ -1,11 +1,17 @@
 """Autoregressive text/token sampling CLI for nanoGPT on Apple Silicon Metal."""
 
 from std.math import exp
-from std.sys import argv
 from max.gpu.host import DeviceContext
 from nanogpt.data import CharTokenizer
 from nanogpt.model import GPT, KVCache
 from nanogpt.checkpoint import load_checkpoint
+from nanogpt.cli_args import (
+    argv_to_list,
+    has_help_flag,
+    next_flag_value,
+    parse_bool_flag,
+    load_char_tokenizer,
+)
 
 
 def _lcg_u01(mut state: UInt64) -> Float32:
@@ -35,7 +41,6 @@ def _sample_next_token(
     for v in range(vocab_size):
         scaled.append(logits_row[offset + v] / temperature)
 
-    # Top-k threshold: find k-th largest value if 0 < top_k < vocab_size
     var cutoff = Float32(-1e30)
     if top_k > 0 and top_k < vocab_size:
         var top_vals = List[Float32](capacity=top_k)
@@ -132,7 +137,6 @@ def generate_tokens_kv(
     var block_size = gpt.config.block_size
     var cache = KVCache.create(ctx, gpt.config)
 
-    # Prefill prompt tokens into KV cache
     var last_logits = List[Float32]()
     var start = 0
     if len(seq) > block_size:
@@ -146,7 +150,6 @@ def generate_tokens_kv(
         var next_tok = _sample_next_token(last_logits, 0, V, temperature, top_k, rng)
         seq.append(next_tok)
         if pos >= block_size:
-            # Reset cache on context overflow using sliding window
             cache.reset()
             var w_start = len(seq) - block_size + 1
             pos = 0
@@ -159,7 +162,49 @@ def generate_tokens_kv(
     return seq^
 
 
-def main() raises:
+def print_sample_help():
+    print(
+        "Usage: sample [OPTIONS]\n\n"
+        "Autoregressive GPT text/token generation options:\n"
+        "  --ckpt PATH            Checkpoint path                 (default: ckpt_shakespeare.ckpt)\n"
+        "  --meta PATH            CharTokenizer meta.json (decodes UTF-8 output)\n"
+        "  --prompt TEXT          Text prompt when --meta is set  (default: \\n)\n"
+        "  --tokens 'ID ...'      Space-separated token IDs when --meta is unset\n"
+        "  --max-new-tokens N     Number of generated tokens      (default: 100)\n"
+        "  --temperature F        Sampling temperature (0=greedy) (default: 0.8)\n"
+        "  --top-k N              Top-k cutoff (0=disabled)       (default: 40)\n"
+        "  --kv-cache BOOL        Use O(T) KV cache decoding      (default: true)\n"
+        "  --seed N               PRNG seed                       (default: 1337)\n"
+        "  -h, --help             Show this help message"
+    )
+
+
+def parse_token_ids(tokens_str: String) raises -> List[Int32]:
+    """Parse space-separated integer token IDs into `List[Int32]`."""
+    var ids = List[Int32]()
+    if tokens_str != "":
+        for part in tokens_str.split(" "):
+            var s = String(part)
+            if s.byte_length() > 0:
+                ids.append(Int32(atol(s)))
+    return ids^
+
+
+def format_token_ids(ids: List[Int32]) -> String:
+    """Format `List[Int32]` as space-separated string."""
+    var out_line = String("")
+    for k in range(len(ids)):
+        if k > 0:
+            out_line += " "
+        out_line += String(ids[k])
+    return out_line
+
+
+def run_sample(args: List[String]) raises:
+    if has_help_flag(args):
+        print_sample_help()
+        return
+
     var ckpt_path = String("ckpt_shakespeare.ckpt")
     var meta_path = String("")
     var prompt_text = String("\n")
@@ -167,13 +212,14 @@ def main() raises:
     var max_new_tokens = 100
     var temperature = Float32(0.8)
     var top_k = 40
+    var use_kv_cache = True
     var seed = UInt64(1337)
 
-    var args = argv()
-    var i = 1
-    while i + 1 < len(args):
-        var flag = String(args[i])
-        var val = String(args[i + 1])
+    var i = 0
+    while i < len(args):
+        var kv = next_flag_value(args, i, "sample")
+        var flag = kv[0]
+        var val = kv[1]
         if flag == "--ckpt":
             ckpt_path = val
         elif flag == "--meta":
@@ -188,33 +234,38 @@ def main() raises:
             temperature = Float32(atof(val))
         elif flag == "--top-k":
             top_k = atol(val)
+        elif flag == "--kv-cache":
+            use_kv_cache = parse_bool_flag(val, "--kv-cache")
         elif flag == "--seed":
             seed = UInt64(atol(val))
-        i += 2
+        else:
+            raise Error("sample: unknown flag '" + flag + "' (use --help)")
+
+    if max_new_tokens < 0 or top_k < 0 or temperature < 0.0:
+        raise Error("sample: --max-new-tokens, --top-k, and --temperature must be >= 0")
 
     var ctx = DeviceContext()
     var loaded = load_checkpoint(ctx, ckpt_path, batch_size=1, seq_len=0)
 
-    var prompt_ids = List[Int32]()
+    var prompt_ids: List[Int32]
     if meta_path != "":
         var tok = CharTokenizer.load(meta_path)
         prompt_ids = tok.encode(prompt_text)
-        var out_ids = generate_tokens(
+        var out_ids = generate_tokens_kv(
+            ctx, loaded[0], prompt_ids, max_new_tokens, temperature, top_k, seed
+        ) if use_kv_cache else generate_tokens(
             ctx, loaded[0], prompt_ids, max_new_tokens, temperature, top_k, seed
         )
         print(tok.decode(out_ids))
     else:
-        if tokens_str != "":
-            for part in tokens_str.split(" "):
-                var s = String(part)
-                if s.byte_length() > 0:
-                    prompt_ids.append(Int32(atol(s)))
-        var out_ids = generate_tokens(
+        prompt_ids = parse_token_ids(tokens_str)
+        var out_ids = generate_tokens_kv(
+            ctx, loaded[0], prompt_ids, max_new_tokens, temperature, top_k, seed
+        ) if use_kv_cache else generate_tokens(
             ctx, loaded[0], prompt_ids, max_new_tokens, temperature, top_k, seed
         )
-        var out_line = String("")
-        for k in range(len(out_ids)):
-            if k > 0:
-                out_line += " "
-            out_line += String(out_ids[k])
-        print(out_line)
+        print(format_token_ids(out_ids))
+
+
+def main() raises:
+    run_sample(argv_to_list())

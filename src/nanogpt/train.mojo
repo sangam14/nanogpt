@@ -1,15 +1,29 @@
-"""Training CLI and AdamW + cosine-LR loop for nanoGPT on Apple Silicon Metal."""
+"""Unified Training CLI & AdamW + cosine-LR loop for nanoGPT & architectures on Metal GPU."""
 
 from std.math import cos, sqrt
-from std.sys import argv
 from std.time import perf_counter_ns
 from max.gpu.host import DeviceContext
 from nanogpt.config import GPTConfig, TrainConfig
-from nanogpt.data import Dataset, CharTokenizer
+from nanogpt.data import Dataset, CharTokenizer, PackedDataset, PrefetchLoader
 from nanogpt.tensor import GpuTensor
 from nanogpt.model import GPT, GPTParameters, AdamWState
 from nanogpt.kernels.optimizer import grad_norm_sq_into, scale_tensor, adamw_step
 from nanogpt.checkpoint import save_checkpoint_with_opt, load_checkpoint_into
+from nanogpt.architectures.moe import MoEConfig, MoELM, step_moe_adamw
+from nanogpt.architectures.mamba import MambaConfig, MambaLM, step_mamba_adamw
+from nanogpt.architectures.rnn_lstm import RNNConfig, RNNLM, step_rnn_adamw, LSTMLM, step_lstm_adamw
+from nanogpt.train_vit import run_train_vit
+from nanogpt.train_mtp import run_train_mtp
+from nanogpt.cli_args import (
+    argv_to_list,
+    has_help_flag,
+    is_flag_on,
+    next_flag_value,
+    parse_bool_flag,
+    load_char_tokenizer,
+    load_text_dataset,
+    log_train_step,
+)
 
 
 def get_lr(step: Int, tc: TrainConfig) -> Float32:
@@ -118,7 +132,6 @@ def step_adamw(
             adamw_step(ctx, gpt.params.blocks[l].ln2_b, gpt.grads.blocks[l].ln2_b, opt.m.blocks[l].ln2_b, opt.v.blocks[l].ln2_b, lr, b1, b2, eps, 0.0, step)
             adamw_step(ctx, gpt.params.blocks[l].mlp_fc_b, gpt.grads.blocks[l].mlp_fc_b, opt.m.blocks[l].mlp_fc_b, opt.v.blocks[l].mlp_fc_b, lr, b1, b2, eps, 0.0, step)
             adamw_step(ctx, gpt.params.blocks[l].mlp_proj_b, gpt.grads.blocks[l].mlp_proj_b, opt.m.blocks[l].mlp_proj_b, opt.v.blocks[l].mlp_proj_b, lr, b1, b2, eps, 0.0, step)
-    ctx.synchronize()
 
 
 def _estimate_val_loss(
@@ -135,9 +148,91 @@ def _estimate_val_loss(
     return total / Float32(tc.eval_iters)
 
 
-def main() raises:
+def _post_gpt_step(
+    ctx: DeviceContext,
+    mut gpt: GPT,
+    mut opt: AdamWState,
+    val_ds: Dataset,
+    tc: TrainConfig,
+    step: Int,
+    max_iters: Int,
+    eval_interval: Int,
+    out_path: String,
+    loss_accum: Float32,
+    cur_lr: Float32,
+    dt_ms: Float64,
+    mut best_val: Float32,
+) raises:
+    if step == 1 or step % 10 == 0 or step == max_iters:
+        log_train_step(step, max_iters, loss_accum, cur_lr, dt_ms)
+    if step % eval_interval == 0 or step == max_iters:
+        var vloss = _estimate_val_loss(ctx, gpt, val_ds, tc)
+        print("  [eval] step=" + String(step) + " val_loss=" + String(vloss))
+        if vloss < best_val and out_path != "":
+            best_val = vloss
+            save_checkpoint_with_opt(ctx, out_path, gpt, opt, step, vloss)
+            print("  [ckpt] saved to " + out_path)
+
+
+def _find_arch(args: List[String]) -> String:
+    for i in range(len(args) - 1):
+        if args[i] == "--arch":
+            return args[i + 1]
+    return "gpt"
+
+
+def print_train_help():
+    print(
+        "Usage: train [OPTIONS]\n\n"
+        "Architecture selection:\n"
+        "  --arch NAME          LM: gpt | moe | mamba | rnn | lstm | mtp\n"
+        "                       Vision: vit | mixer | resnet | dit  (default: gpt)\n\n"
+        "Common LM options:\n"
+        "  --data-dir DIR       Dataset dir (train.bin, val.bin, meta.json) (default: data/shakespeare_char)\n"
+        "  --out PATH           Checkpoint output path (empty to skip)   (default: ckpt_shakespeare.ckpt)\n"
+        "  --resume PATH        Resume GPT checkpoint path\n"
+        "  --max-iters N        Training steps                             (default: 500)\n"
+        "  --batch-size N       Sequences per micro-batch                  (default: 8)\n"
+        "  --block-size N       Context window length                      (default: 128)\n"
+        "  --n-layer N          Number of blocks/layers                    (default: 4)\n"
+        "  --n-head N           Attention heads (gpt/moe)                  (default: 4)\n"
+        "  --n-embd N           Embedding/hidden width                     (default: 128)\n"
+        "  --dropout F          Dropout prob (gpt)                         (default: 0.2)\n"
+        "  --lr F               Peak learning rate                         (default: 1e-3)\n"
+        "  --min-lr F           Cosine decay minimum LR                    (default: 0.1 * lr)\n"
+        "  --weight-decay F     AdamW weight decay                         (default: 0.1)\n"
+        "  --eval-interval N    Validation frequency in steps              (default: 100)\n"
+        "  --eval-iters N       Validation batches per eval                (default: 10)\n"
+        "  --grad-accum N       Gradient accumulation micro-steps (gpt)    (default: 1)\n"
+        "  --bias BOOL          Use bias in linear/LN layers (gpt)         (default: false)\n"
+        "  --use-rope BOOL      Enable Rotary Position Embeddings (gpt)    (default: false)\n"
+        "  --packed BOOL        Use sequence packing + prefetch + doc mask (default: false)\n"
+        "  --eot-token N        Document separator ID when --packed true   (default: 0)\n"
+        "  --seed N             PRNG seed                                  (default: 1337)\n\n"
+        "MoE / Mamba extras:\n"
+        "  --n-experts N        MoE expert count (default: 4)    --top-k N    MoE top-k (default: 2)\n"
+        "  --aux-coeff F        MoE aux loss weight (default: 0.01)\n"
+        "  --d-state N          Mamba SSM state dim (default: 16) --d-conv N  Mamba conv (default: 4)\n"
+        "  --expand N           Mamba inner expansion (default: 2)\n"
+        "  -h, --help           Show this help message"
+    )
+
+
+def run_train(args: List[String]) raises:
+    var arch = _find_arch(args)
+    if arch == "vit" or arch == "mixer" or arch == "resnet" or arch == "dit":
+        run_train_vit(args)
+        return
+    if arch == "mtp":
+        run_train_mtp(args)
+        return
+    if has_help_flag(args):
+        print_train_help()
+        return
+
     var data_dir = String("data/shakespeare_char")
     var out_path = String("ckpt_shakespeare.ckpt")
+    var resume_path = String("")
     var max_iters = 500
     var batch_size = 8
     var block_size = 128
@@ -146,17 +241,31 @@ def main() raises:
     var n_embd = 128
     var dropout = Float32(0.2)
     var lr = Float32(1e-3)
+    var min_lr = Float32(-1.0)
+    var weight_decay = Float32(0.1)
     var eval_interval = 100
+    var eval_iters = 10
     var grad_accum = 1
     var bias = False
-    var resume_path = String("")
+    var use_rope = False
+    var packed = False
+    var eot_token = 0
+    var seed = UInt64(1337)
+    var n_experts = 4
+    var top_k = 2
+    var aux_coeff = Float32(0.01)
+    var d_state = 16
+    var d_conv = 4
+    var expand = 2
 
-    var args = argv()
-    var i = 1
-    while i + 1 < len(args):
-        var flag = String(args[i])
-        var val = String(args[i + 1])
-        if flag == "--data-dir":
+    var i = 0
+    while i < len(args):
+        var kv = next_flag_value(args, i, "train")
+        var flag = kv[0]
+        var val = kv[1]
+        if flag == "--arch":
+            arch = val
+        elif flag == "--data-dir":
             data_dir = val
         elif flag == "--out":
             out_path = val
@@ -178,100 +287,197 @@ def main() raises:
             dropout = Float32(atof(val))
         elif flag == "--lr":
             lr = Float32(atof(val))
+        elif flag == "--min-lr":
+            min_lr = Float32(atof(val))
+        elif flag == "--weight-decay":
+            weight_decay = Float32(atof(val))
         elif flag == "--eval-interval":
             eval_interval = atol(val)
+        elif flag == "--eval-iters":
+            eval_iters = atol(val)
         elif flag == "--grad-accum":
             grad_accum = atol(val)
         elif flag == "--bias":
-            bias = (val == "1" or val == "true")
-        i += 2
+            bias = parse_bool_flag(val, "--bias")
+        elif flag == "--use-rope":
+            use_rope = parse_bool_flag(val, "--use-rope")
+        elif flag == "--packed":
+            packed = parse_bool_flag(val, "--packed")
+        elif flag == "--eot-token":
+            eot_token = atol(val)
+        elif flag == "--seed":
+            seed = UInt64(atol(val))
+        elif flag == "--n-experts":
+            n_experts = atol(val)
+        elif flag == "--top-k":
+            top_k = atol(val)
+        elif flag == "--aux-coeff":
+            aux_coeff = Float32(atof(val))
+        elif flag == "--d-state":
+            d_state = atol(val)
+        elif flag == "--d-conv":
+            d_conv = atol(val)
+        elif flag == "--expand":
+            expand = atol(val)
+        else:
+            raise Error("train: unknown flag '" + flag + "' (use --help)")
 
-    if (
-        max_iters <= 0
-        or batch_size <= 0
-        or block_size <= 0
-        or eval_interval <= 0
-        or grad_accum <= 0
-    ):
-        raise Error(
-            "train: --max-iters, --batch-size, --block-size, --eval-interval, and --grad-accum must be > 0"
-        )
+    if max_iters <= 0 or batch_size <= 0 or block_size <= 0 or eval_interval <= 0 or grad_accum <= 0 or eval_iters <= 0:
+        raise Error("train: --max-iters, --batch-size, --block-size, --eval-interval, --eval-iters, and --grad-accum must be > 0")
+    if arch != "gpt" and arch != "moe" and arch != "mamba" and arch != "rnn" and arch != "lstm":
+        raise Error("train: unknown --arch '" + arch + "' (use --help)")
 
-    var tok = CharTokenizer.load(data_dir + "/meta.json")
-    var train_ds = Dataset.load(data_dir + "/train.bin")
-    var val_ds = Dataset.load(data_dir + "/val.bin")
+    if min_lr < 0.0:
+        min_lr = lr * Float32(0.1)
 
-    var cfg = GPTConfig(
-        block_size=block_size,
-        vocab_size=tok.vocab_size(),
-        n_layer=n_layer,
-        n_head=n_head,
-        n_embd=n_embd,
-        dropout=dropout,
-        bias=bias,
-    )
+    var tok = load_char_tokenizer(data_dir)
+    var train_ds = load_text_dataset(data_dir, "train")
+    var val_ds = load_text_dataset(data_dir, "val")
+    var vocab_size = tok.vocab_size()
+
     var tc = TrainConfig(
         batch_size=batch_size,
         max_iters=max_iters,
         learning_rate=lr,
-        min_lr=lr * Float32(0.1),
+        min_lr=min_lr,
         warmup_iters=min(100, max_iters // 10),
         lr_decay_iters=max_iters,
+        weight_decay=weight_decay,
         grad_accum_steps=grad_accum,
         eval_interval=eval_interval,
+        eval_iters=eval_iters,
+        seed=seed,
     )
-
     var ctx = DeviceContext()
-    var gpt = GPT.create(ctx, cfg, batch_size, block_size)
-    gpt.init_weights(ctx, tc.seed)
-    var opt = AdamWState.create(ctx, cfg)
-    var start_step = 1
-    var best_val = Float32(1e30)
-    if resume_path != "":
-        var resumed = load_checkpoint_into(ctx, resume_path, gpt, opt)
-        start_step = resumed[0] + 1
-        best_val = resumed[1]
-        print("Resumed from " + resume_path + " at step " + String(start_step - 1))
 
-    print("Training nanoGPT (Metal GPU): params=" + String(gpt.num_parameters()))
-    var rng = tc.seed + UInt64(start_step)
-    var inv_accum = Float32(1.0) / Float32(grad_accum)
+    if arch == "gpt":
+        var cfg = GPTConfig(
+            block_size=block_size, vocab_size=vocab_size, n_layer=n_layer,
+            n_head=n_head, n_embd=n_embd, dropout=dropout, bias=bias, use_rope=use_rope,
+        )
+        var gpt = GPT.create(ctx, cfg, batch_size, block_size)
+        gpt.init_weights(ctx, tc.seed)
+        var opt = AdamWState.create(ctx, cfg)
+        var start_step = 1
+        var best_val = Float32(1e30)
+        if resume_path != "":
+            var resumed = load_checkpoint_into(ctx, resume_path, gpt, opt)
+            start_step = resumed[0] + 1
+            best_val = resumed[1]
+            print("Resumed from " + resume_path + " at step " + String(start_step - 1))
 
-    for step in range(start_step, max_iters + 1):
-        var t0 = perf_counter_ns()
-        gpt.zero_grad(ctx)
-        var loss_accum: Float32 = 0.0
-        for _ in range(grad_accum):
+        print(
+            "Training GPT (Metal GPU): params=" + String(gpt.num_parameters())
+            + " | rope=" + String(use_rope)
+            + " | packed=" + String(packed)
+        )
+        var rng = tc.seed + UInt64(start_step)
+        var inv_accum = Float32(1.0) / Float32(grad_accum)
+
+        if packed:
+            var tok_copy = train_ds.tokens.copy()
+            var pds = PackedDataset(tok_copy^, eot_token=Int32(eot_token))
+            var loader = PrefetchLoader(pds^, batch_size, block_size)
+            for step in range(start_step, max_iters + 1):
+                var t0 = perf_counter_ns()
+                gpt.zero_grad(ctx)
+                var loss_accum: Float32 = 0.0
+                for _ in range(grad_accum):
+                    var batch = loader.next_batch()
+                    loss_accum += gpt.forward(ctx, batch[0], batch[1], True, rng, batch[2]) * inv_accum
+                    gpt.backward(ctx)
+                if grad_accum > 1:
+                    _scale_all_grads(ctx, gpt, inv_accum)
+                var cur_lr = get_lr(step, tc)
+                step_adamw(ctx, gpt, opt, cur_lr, tc, step)
+                _post_gpt_step(ctx, gpt, opt, val_ds, tc, step, max_iters, eval_interval, out_path, loss_accum, cur_lr, Float64(perf_counter_ns() - t0) / 1e6, best_val)
+        else:
+            for step in range(start_step, max_iters + 1):
+                var t0 = perf_counter_ns()
+                gpt.zero_grad(ctx)
+                var loss_accum: Float32 = 0.0
+                for _ in range(grad_accum):
+                    var batch = train_ds.get_batch(batch_size, block_size, rng)
+                    loss_accum += gpt.forward(ctx, batch[0], batch[1], True, rng) * inv_accum
+                    gpt.backward(ctx)
+                if grad_accum > 1:
+                    _scale_all_grads(ctx, gpt, inv_accum)
+                var cur_lr = get_lr(step, tc)
+                step_adamw(ctx, gpt, opt, cur_lr, tc, step)
+                _post_gpt_step(ctx, gpt, opt, val_ds, tc, step, max_iters, eval_interval, out_path, loss_accum, cur_lr, Float64(perf_counter_ns() - t0) / 1e6, best_val)
+        return
+
+    var rng = tc.seed
+    if arch == "moe":
+        var cfg = MoEConfig(
+            vocab_size=vocab_size, block_size=block_size, n_layer=n_layer,
+            n_head=n_head, n_embd=n_embd, n_experts=n_experts, top_k=top_k,
+            aux_loss_coeff=aux_coeff,
+        )
+        var m = MoELM.create(ctx, cfg, batch_size)
+        m.init_weights(ctx, Int(seed))
+        print("Training MoE (Metal GPU): experts=" + String(n_experts) + " top_k=" + String(top_k))
+        for step in range(1, max_iters + 1):
+            var t0 = perf_counter_ns()
             var batch = train_ds.get_batch(batch_size, block_size, rng)
-            var l = gpt.forward(ctx, batch[0], batch[1], True, rng)
-            loss_accum += l * inv_accum
-            gpt.backward(ctx)
-        if grad_accum > 1:
-            _scale_all_grads(ctx, gpt, inv_accum)
+            var loss = m.forward_loss(ctx, batch[0], batch[1])
+            m.backward(ctx, batch[0])
+            var cur_lr = get_lr(step, tc)
+            step_moe_adamw(ctx, m, cur_lr, tc.beta1, tc.beta2, Float32(1e-8), weight_decay, step)
+            var dt_ms = Float64(perf_counter_ns() - t0) / 1e6
+            if step == 1 or step % 10 == 0 or step == max_iters:
+                log_train_step(step, max_iters, loss, cur_lr, dt_ms)
+    elif arch == "mamba":
+        var cfg = MambaConfig(
+            vocab_size=vocab_size, block_size=block_size, n_layer=n_layer,
+            n_embd=n_embd, d_state=d_state, d_conv=d_conv, expand=expand,
+        )
+        var m = MambaLM.create(ctx, cfg, batch_size)
+        m.init_weights(ctx, Int(seed))
+        print("Training Mamba SSM (Metal GPU): d_state=" + String(d_state) + " d_conv=" + String(d_conv) + " expand=" + String(expand))
+        for step in range(1, max_iters + 1):
+            var t0 = perf_counter_ns()
+            var batch = train_ds.get_batch(batch_size, block_size, rng)
+            var loss = m.forward_loss(ctx, batch[0], batch[1])
+            m.backward(ctx, batch[0])
+            var cur_lr = get_lr(step, tc)
+            step_mamba_adamw(ctx, m, cur_lr, tc.beta1, tc.beta2, Float32(1e-8), weight_decay, step)
+            var dt_ms = Float64(perf_counter_ns() - t0) / 1e6
+            if step == 1 or step % 10 == 0 or step == max_iters:
+                log_train_step(step, max_iters, loss, cur_lr, dt_ms)
+    elif arch == "rnn":
+        var cfg = RNNConfig(vocab_size=vocab_size, n_embd=n_embd, hidden_size=n_embd)
+        var m = RNNLM.create(ctx, cfg, batch_size, block_size)
+        m.init_weights(ctx, seed)
+        print("Training RNN (Metal GPU): hidden=" + String(n_embd))
+        for step in range(1, max_iters + 1):
+            var t0 = perf_counter_ns()
+            var batch = train_ds.get_batch(batch_size, block_size, rng)
+            m.zero_grad(ctx)
+            var loss = m.forward(ctx, batch[0], batch[1])
+            m.backward(ctx)
+            var cur_lr = get_lr(step, tc)
+            step_rnn_adamw(ctx, m, cur_lr, tc, step)
+            var dt_ms = Float64(perf_counter_ns() - t0) / 1e6
+            if step == 1 or step % 10 == 0 or step == max_iters:
+                log_train_step(step, max_iters, loss, cur_lr, dt_ms)
+    else:
+        var cfg = RNNConfig(vocab_size=vocab_size, n_embd=n_embd, hidden_size=n_embd)
+        var m = LSTMLM.create(ctx, cfg, batch_size, block_size)
+        m.init_weights(ctx, seed)
+        print("Training LSTM (Metal GPU): hidden=" + String(n_embd))
+        for step in range(1, max_iters + 1):
+            var t0 = perf_counter_ns()
+            var batch = train_ds.get_batch(batch_size, block_size, rng)
+            m.zero_grad(ctx)
+            var loss = m.forward(ctx, batch[0], batch[1])
+            m.backward(ctx)
+            var cur_lr = get_lr(step, tc)
+            step_lstm_adamw(ctx, m, cur_lr, tc, step)
+            var dt_ms = Float64(perf_counter_ns() - t0) / 1e6
+            if step == 1 or step % 10 == 0 or step == max_iters:
+                log_train_step(step, max_iters, loss, cur_lr, dt_ms)
 
-        var cur_lr = get_lr(step, tc)
-        step_adamw(ctx, gpt, opt, cur_lr, tc, step)
-        var dt_ms = Float64(perf_counter_ns() - t0) / 1e6
 
-        if step == 1 or step % 10 == 0:
-            print(
-                "step "
-                + String(step)
-                + "/"
-                + String(max_iters)
-                + " | loss="
-                + String(loss_accum)
-                + " | lr="
-                + String(cur_lr)
-                + " | "
-                + String(Int(dt_ms))
-                + " ms"
-            )
-
-        if step % eval_interval == 0 or step == max_iters:
-            var vloss = _estimate_val_loss(ctx, gpt, val_ds, tc)
-            print("  [eval] step=" + String(step) + " val_loss=" + String(vloss))
-            if vloss < best_val:
-                best_val = vloss
-                save_checkpoint_with_opt(ctx, out_path, gpt, opt, step, vloss)
-                print("  [ckpt] saved to " + out_path)
+def main() raises:
+    run_train(argv_to_list())

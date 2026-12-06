@@ -138,7 +138,8 @@ def save_checkpoint(
     _append_f32(buf, model.config.dropout)
     _append_i32(buf, Int32(step))
     _append_f32(buf, val_loss)
-    _append_i32(buf, Int32(0))  # flags=0
+    var flags = Int32(2) if model.config.use_rope else Int32(0)
+    _append_i32(buf, flags)  # flags: bit 1 = use_rope
 
     _append_params(ctx, buf, model.params, model.config)
 
@@ -170,7 +171,8 @@ def save_checkpoint_with_opt(
     _append_f32(buf, model.config.dropout)
     _append_i32(buf, Int32(step))
     _append_f32(buf, val_loss)
-    _append_i32(buf, Int32(1))  # flags: bit 0 = has_opt_state
+    var flags = Int32(1) | (Int32(2) if model.config.use_rope else Int32(0))
+    _append_i32(buf, flags)  # flags: bit 0 = has_opt_state, bit 1 = use_rope
 
     _append_params(ctx, buf, model.params, model.config)
     _append_params(ctx, buf, opt.m, model.config)
@@ -205,7 +207,8 @@ def _read_header(buf: List[UInt8], path: String) raises -> Tuple[GPTConfig, Int,
     var step = Int(_read_i32(buf, 36))
     var val_loss = _read_f32(buf, 40)
     var flags = Int(_read_i32(buf, 44))
-    var cfg = GPTConfig(block_size, vocab_size, n_layer, n_head, n_embd, dropout, bias)
+    var use_rope = (flags & 2) != 0
+    var cfg = GPTConfig(block_size, vocab_size, n_layer, n_head, n_embd, dropout, bias, use_rope)
     return (cfg^, step, val_loss, version, flags)
 
 

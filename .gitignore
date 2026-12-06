@@ -4,8 +4,7 @@
 pixi.lock
 __pycache__/
 *.pyc
-data/*/train.bin
-data/*/val.bin
-data/*/meta.json
+data/*/*.bin
 data/*/input.txt
+data/*/meta.json
 *.ckpt

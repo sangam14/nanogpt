@@ -104,3 +104,48 @@ All attention variants implement both **forward** and **exact analytical backwar
      $$A = -\exp(A_{\log}), \qquad h_t = \exp(\Delta_t A) \odot h_{t-1} + \Delta_t B_t x_{\text{conv}, t}, \qquad y_t = C_t^T h_t + D_{\text{skip}} x_{\text{conv}, t}$$
   5. Gated output $y_{\text{gated}} = y \odot \text{SiLU}(z) \to \text{Linear} + \text{Residual}$.
 - **Backward**: Exact reverse scan BPTT over $t = T-1 \dots 0$ on Metal GPU, computing analytical gradients for $A_{\log}, D_{\text{skip}}, \Delta_t, B_t, C_t, x_{\text{conv}}$, and the causal 1D convolution.
+
+---
+
+## Part 3: Training & Metal GPU Benchmark Results
+
+All benchmarks below were measured on Apple Silicon Metal GPU (`--arch all --iters 100`, after 3 warmup steps, synchronized per step). Re-run anytime after dataset prep with:
+
+```bash
+pixi run mojo -I src src/nanogpt/cli.mojo bench --arch all --iters 100
+```
+
+### Language Models — TinyShakespeare (`B=8, T=64, C=64, L=2, steps=100`)
+
+| Architecture | Init Loss | Final Loss | ms / step | Throughput |
+|---|---:|---:|---:|---:|
+| **Mamba (SSM)** | 4.2124 | 2.3707 | 8.34 ms | 61,377 tok/s |
+| **GPT (Transformer)** | 4.1852 | 2.6068 | 9.46 ms | 54,103 tok/s |
+| **MoE (E=4, K=2)** | 4.2241 | 2.6097 | 16.27 ms | 31,461 tok/s |
+| **RNN** | 4.1734 | 2.8520 | 20.49 ms | 24,985 tok/s |
+| **LSTM** | 4.1745 | 3.0648 | 26.74 ms | 19,144 tok/s |
+
+```mermaid
+xychart-beta
+    title "Language Model Metal GPU Throughput (tok/s)"
+    x-axis ["Mamba", "GPT", "MoE", "RNN", "LSTM"]
+    y-axis "Tokens / sec" 0 --> 65000
+    bar [61377, 54103, 31461, 24985, 19144]
+```
+
+### Vision Models — CIFAR-10 (`32x32x3, B=16, steps=100`)
+
+| Architecture | Loss Metric | Init Loss | Final Loss | ms / step | Throughput |
+|---|---|---:|---:|---:|---:|
+| **MLP-Mixer** | 10-class CE | 2.3359 | 2.0497 | 10.40 ms | 1,539 img/s |
+| **ViT** | 10-class CE | 2.3550 | 2.2858 | 13.59 ms | 1,177 img/s |
+| **DiT** | Noise MSE | 0.3308 | 0.3339 | 16.03 ms | 998 img/s |
+| **ResNet** | 10-class CE | 2.4146 | 2.1922 | 61.87 ms | 259 img/s |
+
+```mermaid
+xychart-beta
+    title "Vision Model Metal GPU Throughput (img/s)"
+    x-axis ["MLP-Mixer", "ViT", "DiT", "ResNet"]
+    y-axis "Images / sec" 0 --> 1700
+    bar [1539, 1177, 998, 259]
+```

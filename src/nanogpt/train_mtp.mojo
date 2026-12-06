@@ -1,12 +1,32 @@
 """Multi-Token Prediction (MTP) + RoPE training CLI on Apple Silicon Metal GPU."""
 
-from std.sys import argv
+from std.math import cos
 from std.time import perf_counter_ns
 from max.gpu.host import DeviceContext
 from nanogpt.config import GPTConfig, TrainConfig
-from nanogpt.data import Dataset, CharTokenizer
+from nanogpt.data import Dataset
 from nanogpt.mtp import MTPModel, MTPAdamWState, step_mtp_adamw
-from nanogpt.train import get_lr
+from nanogpt.cli_args import (
+    argv_to_list,
+    has_help_flag,
+    next_flag_value,
+    load_char_tokenizer,
+    load_text_dataset,
+)
+
+
+def _mtp_lr(step: Int, tc: TrainConfig) -> Float32:
+    if step < tc.warmup_iters:
+        return tc.learning_rate * Float32(step + 1) / Float32(tc.warmup_iters + 1)
+    if step >= tc.lr_decay_iters or tc.lr_decay_iters <= tc.warmup_iters:
+        return tc.min_lr
+    var decay_ratio = Float32(step - tc.warmup_iters) / Float32(
+        tc.lr_decay_iters - tc.warmup_iters
+    )
+    var coeff = Float32(0.5) * (
+        Float32(1.0) + cos(Float32(3.141592653589793) * decay_ratio)
+    )
+    return tc.min_lr + coeff * (tc.learning_rate - tc.min_lr)
 
 
 def _get_mtp_batch(
@@ -44,7 +64,28 @@ def _get_mtp_batch(
     return (idx^, targets^)
 
 
-def main() raises:
+def print_train_mtp_help():
+    print(
+        "Usage: train_mtp [OPTIONS]\n\n"
+        "Multi-Token Prediction (MTP) + RoPE training options:\n"
+        "  --data-dir DIR       Dataset directory          (default: data/shakespeare_char)\n"
+        "  --max-iters N        Training steps             (default: 200)\n"
+        "  --batch-size N       Sequences per batch        (default: 8)\n"
+        "  --block-size N       Context window length      (default: 64)\n"
+        "  --n-layer N          Transformer layers         (default: 3)\n"
+        "  --n-head N           Attention heads            (default: 4)\n"
+        "  --n-embd N           Embedding width            (default: 128)\n"
+        "  --mtp-n N            Future prediction heads    (default: 4)\n"
+        "  --lr F               Peak learning rate         (default: 1e-3)\n"
+        "  -h, --help           Show this help message"
+    )
+
+
+def run_train_mtp(args: List[String]) raises:
+    if has_help_flag(args):
+        print_train_mtp_help()
+        return
+
     var data_dir = String("data/shakespeare_char")
     var max_iters = 200
     var batch_size = 8
@@ -55,12 +96,15 @@ def main() raises:
     var mtp_n = 4
     var lr = Float32(1e-3)
 
-    var args = argv()
-    var i = 1
-    while i + 1 < len(args):
-        var flag = String(args[i])
-        var val = String(args[i + 1])
-        if flag == "--data-dir":
+    var i = 0
+    while i < len(args):
+        var kv = next_flag_value(args, i, "train_mtp")
+        var flag = kv[0]
+        var val = kv[1]
+        if flag == "--arch":
+            if val != "mtp":
+                raise Error("train_mtp: expected --arch mtp, got '" + val + "'")
+        elif flag == "--data-dir":
             data_dir = val
         elif flag == "--max-iters":
             max_iters = atol(val)
@@ -78,10 +122,14 @@ def main() raises:
             mtp_n = atol(val)
         elif flag == "--lr":
             lr = Float32(atof(val))
-        i += 2
+        else:
+            raise Error("train_mtp: unknown flag '" + flag + "' (use --help)")
 
-    var tok = CharTokenizer.load(data_dir + "/meta.json")
-    var train_ds = Dataset.load(data_dir + "/train.bin")
+    if max_iters <= 0 or batch_size <= 0 or block_size <= 0 or mtp_n <= 0:
+        raise Error("train_mtp: --max-iters, --batch-size, --block-size, and --mtp-n must be > 0")
+
+    var tok = load_char_tokenizer(data_dir)
+    var train_ds = load_text_dataset(data_dir, "train")
 
     var cfg = GPTConfig(
         block_size=block_size,
@@ -116,11 +164,11 @@ def main() raises:
         mtp.zero_grad(ctx)
         var loss = mtp.forward_mtp(ctx, batch[0], batch[1], True, rng)
         mtp.backward_mtp(ctx)
-        var cur_lr = get_lr(step, tc)
+        var cur_lr = _mtp_lr(step, tc)
         step_mtp_adamw(ctx, mtp, opt, cur_lr, tc, step)
         var dt_ms = Float64(perf_counter_ns() - t0) / 1e6
 
-        if step == 1 or step % 20 == 0:
+        if step == 1 or step % 20 == 0 or step == max_iters:
             print(
                 "step "
                 + String(step)
@@ -132,3 +180,7 @@ def main() raises:
                 + String(Int(dt_ms))
                 + " ms"
             )
+
+
+def main() raises:
+    run_train_mtp(argv_to_list())
