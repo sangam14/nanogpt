@@ -1,0 +1,178 @@
+"""Binary NGPT checkpoint save/load for trained models and exported GPT-2 weights."""
+
+from std.memory import bitcast
+from max.gpu.host import DeviceContext
+from nanogpt.config import GPTConfig
+from nanogpt.tensor import GpuTensor
+from nanogpt.model import GPT
+
+
+def _append_u32(mut buf: List[UInt8], val: UInt32):
+    buf.append(UInt8(val & 0xFF))
+    buf.append(UInt8((val >> 8) & 0xFF))
+    buf.append(UInt8((val >> 16) & 0xFF))
+    buf.append(UInt8((val >> 24) & 0xFF))
+
+
+def _append_i32(mut buf: List[UInt8], val: Int32):
+    _append_u32(buf, bitcast[DType.uint32](val))
+
+
+def _append_f32(mut buf: List[UInt8], val: Float32):
+    _append_u32(buf, bitcast[DType.uint32](val))
+
+
+def _read_u32(buf: List[UInt8], offset: Int) -> UInt32:
+    return (
+        UInt32(buf[offset])
+        | (UInt32(buf[offset + 1]) << 8)
+        | (UInt32(buf[offset + 2]) << 16)
+        | (UInt32(buf[offset + 3]) << 24)
+    )
+
+
+def _read_i32(buf: List[UInt8], offset: Int) -> Int32:
+    return bitcast[DType.int32](_read_u32(buf, offset))
+
+
+def _read_f32(buf: List[UInt8], offset: Int) -> Float32:
+    return bitcast[DType.float32](_read_u32(buf, offset))
+
+
+def _append_tensor(ctx: DeviceContext, mut buf: List[UInt8], t: GpuTensor) raises:
+    var vals = t.to_host(ctx)
+    for i in range(len(vals)):
+        _append_f32(buf, vals[i])
+
+
+def _read_tensor(
+    ctx: DeviceContext,
+    buf: List[UInt8],
+    mut offset: Int,
+    mut t: GpuTensor,
+) raises:
+    var n = t.numel()
+    if offset + n * 4 > len(buf):
+        raise Error("load_checkpoint: unexpected EOF while reading tensor")
+    var vals = List[Float32](capacity=n)
+    for _ in range(n):
+        vals.append(_read_f32(buf, offset))
+        offset += 4
+    var tmp = GpuTensor.from_host(ctx, vals, t.d0, t.d1, t.d2, t.d3)
+    ctx.enqueue_copy(t.device_buffer, tmp.device_buffer)
+    ctx.synchronize()
+
+
+def save_checkpoint(
+    ctx: DeviceContext, path: String, model: GPT, step: Int, val_loss: Float32
+) raises:
+    """Serialize `GPT` config, step, val_loss, and all weights to an `NGPT` binary file."""
+    var buf = List[UInt8]()
+    # Magic "NGPT"
+    buf.append(UInt8(ord("N")))
+    buf.append(UInt8(ord("G")))
+    buf.append(UInt8(ord("P")))
+    buf.append(UInt8(ord("T")))
+    _append_i32(buf, Int32(1))  # version
+    _append_i32(buf, Int32(model.config.block_size))
+    _append_i32(buf, Int32(model.config.vocab_size))
+    _append_i32(buf, Int32(model.config.n_layer))
+    _append_i32(buf, Int32(model.config.n_head))
+    _append_i32(buf, Int32(model.config.n_embd))
+    _append_i32(buf, Int32(1) if model.config.bias else Int32(0))
+    _append_f32(buf, model.config.dropout)
+    _append_i32(buf, Int32(step))
+    _append_f32(buf, val_loss)
+    _append_i32(buf, Int32(0))  # reserved
+
+    _append_tensor(ctx, buf, model.params.wte)
+    _append_tensor(ctx, buf, model.params.wpe)
+    for l in range(model.config.n_layer):
+        _append_tensor(ctx, buf, model.params.blocks[l].ln1_w)
+        if model.config.bias:
+            _append_tensor(ctx, buf, model.params.blocks[l].ln1_b)
+        _append_tensor(ctx, buf, model.params.blocks[l].c_attn_w)
+        if model.config.bias:
+            _append_tensor(ctx, buf, model.params.blocks[l].c_attn_b)
+        _append_tensor(ctx, buf, model.params.blocks[l].c_proj_w)
+        if model.config.bias:
+            _append_tensor(ctx, buf, model.params.blocks[l].c_proj_b)
+        _append_tensor(ctx, buf, model.params.blocks[l].ln2_w)
+        if model.config.bias:
+            _append_tensor(ctx, buf, model.params.blocks[l].ln2_b)
+        _append_tensor(ctx, buf, model.params.blocks[l].mlp_fc_w)
+        if model.config.bias:
+            _append_tensor(ctx, buf, model.params.blocks[l].mlp_fc_b)
+        _append_tensor(ctx, buf, model.params.blocks[l].mlp_proj_w)
+        if model.config.bias:
+            _append_tensor(ctx, buf, model.params.blocks[l].mlp_proj_b)
+    _append_tensor(ctx, buf, model.params.ln_f_w)
+    if model.config.bias:
+        _append_tensor(ctx, buf, model.params.ln_f_b)
+
+    with open(path, "w") as f:
+        f.write_bytes(buf)
+
+
+def load_checkpoint(
+    ctx: DeviceContext, path: String, batch_size: Int, seq_len: Int
+) raises -> Tuple[GPT, Int, Float32]:
+    """Load an `NGPT` binary checkpoint and return `(GPT, step, val_loss)`."""
+    var buf: List[UInt8]
+    with open(path, "r") as f:
+        buf = f.read_bytes()
+
+    if len(buf) < 48:
+        raise Error("load_checkpoint: file too small to be an NGPT checkpoint: " + path)
+    if (
+        buf[0] != UInt8(ord("N"))
+        or buf[1] != UInt8(ord("G"))
+        or buf[2] != UInt8(ord("P"))
+        or buf[3] != UInt8(ord("T"))
+    ):
+        raise Error("load_checkpoint: invalid magic header (expected 'NGPT') in " + path)
+
+    var version = Int(_read_i32(buf, 4))
+    if version != 1:
+        raise Error("load_checkpoint: unsupported version " + String(version))
+
+    var block_size = Int(_read_i32(buf, 8))
+    var vocab_size = Int(_read_i32(buf, 12))
+    var n_layer = Int(_read_i32(buf, 16))
+    var n_head = Int(_read_i32(buf, 20))
+    var n_embd = Int(_read_i32(buf, 24))
+    var bias = Int(_read_i32(buf, 28)) != 0
+    var dropout = _read_f32(buf, 32)
+    var step = Int(_read_i32(buf, 36))
+    var val_loss = _read_f32(buf, 40)
+
+    var cfg = GPTConfig(block_size, vocab_size, n_layer, n_head, n_embd, dropout, bias)
+    var gpt = GPT.create(ctx, cfg, batch_size, seq_len)
+
+    var offset = 48
+    _read_tensor(ctx, buf, offset, gpt.params.wte)
+    _read_tensor(ctx, buf, offset, gpt.params.wpe)
+    for l in range(n_layer):
+        _read_tensor(ctx, buf, offset, gpt.params.blocks[l].ln1_w)
+        if bias:
+            _read_tensor(ctx, buf, offset, gpt.params.blocks[l].ln1_b)
+        _read_tensor(ctx, buf, offset, gpt.params.blocks[l].c_attn_w)
+        if bias:
+            _read_tensor(ctx, buf, offset, gpt.params.blocks[l].c_attn_b)
+        _read_tensor(ctx, buf, offset, gpt.params.blocks[l].c_proj_w)
+        if bias:
+            _read_tensor(ctx, buf, offset, gpt.params.blocks[l].c_proj_b)
+        _read_tensor(ctx, buf, offset, gpt.params.blocks[l].ln2_w)
+        if bias:
+            _read_tensor(ctx, buf, offset, gpt.params.blocks[l].ln2_b)
+        _read_tensor(ctx, buf, offset, gpt.params.blocks[l].mlp_fc_w)
+        if bias:
+            _read_tensor(ctx, buf, offset, gpt.params.blocks[l].mlp_fc_b)
+        _read_tensor(ctx, buf, offset, gpt.params.blocks[l].mlp_proj_w)
+        if bias:
+            _read_tensor(ctx, buf, offset, gpt.params.blocks[l].mlp_proj_b)
+    _read_tensor(ctx, buf, offset, gpt.params.ln_f_w)
+    if bias:
+        _read_tensor(ctx, buf, offset, gpt.params.ln_f_b)
+
+    return (gpt^, step, val_loss)
