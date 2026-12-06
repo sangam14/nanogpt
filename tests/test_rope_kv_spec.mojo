@@ -3,7 +3,7 @@ from max.gpu.host import DeviceContext
 from nanogpt.config import GPTConfig
 from nanogpt.tensor import GpuTensor
 from nanogpt.kernels.rope import rope_fwd, rope_bwd
-from nanogpt.model import GPT
+from nanogpt.model import GPT, KVCache
 
 
 def test_rope_parity(ctx: DeviceContext) raises:
@@ -111,8 +111,56 @@ def test_gpt_rope_finite_diff(ctx: DeviceContext) raises:
         raise Error("GPT RoPE finite-diff mismatch")
 
 
+def _check_kv_parity_for_cfg(ctx: DeviceContext, use_rope: Bool) raises:
+    var cfg = GPTConfig(
+        block_size=8,
+        vocab_size=11,
+        n_layer=2,
+        n_head=2,
+        n_embd=16,
+        dropout=0.0,
+        bias=True,
+        use_rope=use_rope,
+    )
+    var prompt = List[Int32]()
+    prompt.append(2); prompt.append(5); prompt.append(1); prompt.append(7)
+
+    # 1. Reference full-sequence forward
+    var gpt_full = GPT.create(ctx, cfg, batch_size=1, seq_len=8)
+    gpt_full.init_weights(ctx, 42)
+    var _ = gpt_full.forward(ctx, prompt, List[Int32](), False, 0)
+    var ref_logits = gpt_full.logits.slice_to_host(ctx, 3 * cfg.vocab_size, cfg.vocab_size)
+
+    # 2. Incremental KV-cache forward (1 token at a time)
+    var gpt_kv = GPT.create(ctx, cfg, batch_size=1, seq_len=8)
+    gpt_kv.init_weights(ctx, 42)
+    var cache = KVCache.create(ctx, cfg)
+    var kv_logits = List[Float32]()
+    for pos in range(4):
+        kv_logits = gpt_kv.forward_kv_step(ctx, prompt[pos], pos, cache)
+
+    for v in range(cfg.vocab_size):
+        if abs(kv_logits[v] - ref_logits[v]) >= 1e-4:
+            raise Error(
+                "KV cache logits mismatch (use_rope="
+                + String(use_rope)
+                + ") at v="
+                + String(v)
+                + " kv="
+                + String(kv_logits[v])
+                + " ref="
+                + String(ref_logits[v])
+            )
+
+
+def test_kv_cache_parity(ctx: DeviceContext) raises:
+    _check_kv_parity_for_cfg(ctx, False)
+    _check_kv_parity_for_cfg(ctx, True)
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_rope_parity(ctx)
     test_gpt_rope_finite_diff(ctx)
+    test_kv_cache_parity(ctx)
     print("test_rope_kv_spec PASSED!")

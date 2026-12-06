@@ -1,8 +1,10 @@
 """GPT-2 / nanoGPT Transformer model with explicit Metal GPU forward & backward passes."""
 
-from std.math import ceildiv, cos, log, sin, sqrt
-from max.gpu import block_idx, block_dim, thread_idx
+from std.math import ceildiv, cos, exp, log, sin, sqrt
+from std.memory import stack_allocation
+from max.gpu import block_idx, block_dim, thread_idx, barrier
 from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.memory import AddressSpace
 from nanogpt.config import GPTConfig
 from nanogpt.tensor import GpuTensor
 from nanogpt.kernels.matmul import matmul_nn, matmul_nt, matmul_tn
@@ -150,6 +152,164 @@ def _heads_split_kernel(
         var src_idx = (b * t_i + t) * c_i + h * hs_i + d
         var dst_idx = ((b * h_i + h) * t_i + t) * hs_i + d
         dst[unsafe_offset=dst_idx] = src[unsafe_offset=src_idx]
+
+
+def _single_embed_kernel[
+    use_wpe: Bool
+](
+    wte: Pointer[Float32, ImmutAnyOrigin],
+    wpe: Pointer[Float32, ImmutAnyOrigin],
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    token_id: Int32,
+    pos: Int32,
+    C: Int32,
+):
+    var c = Int(block_idx.x * block_dim.x + thread_idx.x)
+    var c_i = Int(C)
+    if c < c_i:
+        var val = wte[unsafe_offset = Int(token_id) * c_i + c]
+        comptime if use_wpe:
+            val += wpe[unsafe_offset = Int(pos) * c_i + c]
+        out_ptr[unsafe_offset=c] = val
+
+
+def _kv_cache_append_kernel(
+    k_in: Pointer[Float32, ImmutAnyOrigin],
+    v_in: Pointer[Float32, ImmutAnyOrigin],
+    k_cache: Pointer[Float32, MutAnyOrigin],
+    v_cache: Pointer[Float32, MutAnyOrigin],
+    pos: Int32,
+    block_size: Int32,
+    n_head: Int32,
+    hs: Int32,
+):
+    """Append single-step `k_in, v_in [n_head, hs]` into `[n_head, block_size, hs]` at `pos`."""
+    var gid = Int(block_idx.x * block_dim.x + thread_idx.x)
+    var h_i = Int(n_head)
+    var hs_i = Int(hs)
+    var bs_i = Int(block_size)
+    if gid < h_i * hs_i:
+        var d = gid % hs_i
+        var h = gid // hs_i
+        var dst = (h * bs_i + Int(pos)) * hs_i + d
+        k_cache[unsafe_offset=dst] = k_in[unsafe_offset=gid]
+        v_cache[unsafe_offset=dst] = v_in[unsafe_offset=gid]
+
+
+def _kv_cache_attn_kernel(
+    q: Pointer[Float32, ImmutAnyOrigin],
+    k_cache: Pointer[Float32, ImmutAnyOrigin],
+    v_cache: Pointer[Float32, ImmutAnyOrigin],
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    pos: Int32,
+    block_size: Int32,
+    hs: Int32,
+    scale: Float32,
+):
+    """One threadgroup (128 threads) per head `h` computing attention over `0..pos`."""
+    comptime KV_BLOCK = 128
+    var sdata = stack_allocation[
+        KV_BLOCK, Float32, address_space = AddressSpace.SHARED
+    ]()
+    var h = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var hs_i = Int(hs)
+    var bs_i = Int(block_size)
+    var seq_n = Int(pos) + 1
+    var q_base = h * hs_i
+    var kv_base = h * bs_i * hs_i
+
+    # 1. Compute max score over t in 0..pos
+    var local_max = Float32(-1e30)
+    var t = tid
+    while t < seq_n:
+        var dot = Float32(0.0)
+        for d in range(hs_i):
+            dot += q[unsafe_offset = q_base + d] * k_cache[unsafe_offset = kv_base + t * hs_i + d]
+        var sc = dot * scale
+        if sc > local_max:
+            local_max = sc
+        t += KV_BLOCK
+    sdata[unsafe_offset=tid] = local_max
+    barrier()
+
+    var stride = KV_BLOCK // 2
+    while stride > 0:
+        if tid < stride:
+            var other = sdata[unsafe_offset = tid + stride]
+            if other > sdata[unsafe_offset=tid]:
+                sdata[unsafe_offset=tid] = other
+        barrier()
+        stride //= 2
+    var row_max = sdata[unsafe_offset=0]
+    barrier()
+
+    # 2. Compute sum of exp(score - row_max)
+    var local_sum = Float32(0.0)
+    t = tid
+    while t < seq_n:
+        var dot = Float32(0.0)
+        for d in range(hs_i):
+            dot += q[unsafe_offset = q_base + d] * k_cache[unsafe_offset = kv_base + t * hs_i + d]
+        local_sum += exp(dot * scale - row_max)
+        t += KV_BLOCK
+    sdata[unsafe_offset=tid] = local_sum
+    barrier()
+
+    stride = KV_BLOCK // 2
+    while stride > 0:
+        if tid < stride:
+            sdata[unsafe_offset=tid] = sdata[unsafe_offset=tid] + sdata[unsafe_offset = tid + stride]
+        barrier()
+        stride //= 2
+    var inv_sum = Float32(1.0) / sdata[unsafe_offset=0]
+    barrier()
+
+    # 3. Weighted sum of V across t in 0..pos for each d in 0..hs
+    var d_idx = tid
+    while d_idx < hs_i:
+        var acc = Float32(0.0)
+        for ti in range(seq_n):
+            var dot = Float32(0.0)
+            for dd in range(hs_i):
+                dot += q[unsafe_offset = q_base + dd] * k_cache[unsafe_offset = kv_base + ti * hs_i + dd]
+            var w = exp(dot * scale - row_max) * inv_sum
+            acc += w * v_cache[unsafe_offset = kv_base + ti * hs_i + d_idx]
+        out_ptr[unsafe_offset = q_base + d_idx] = acc
+        d_idx += KV_BLOCK
+
+
+struct KVCache(Movable):
+    """Per-layer Key/Value cache on Metal GPU for O(T) incremental decoding."""
+
+    var k_layers: List[GpuTensor]
+    var v_layers: List[GpuTensor]
+    var block_size: Int
+    var cur_len: Int
+
+    def __init__(
+        out self,
+        var k_layers: List[GpuTensor],
+        var v_layers: List[GpuTensor],
+        block_size: Int,
+    ):
+        self.k_layers = k_layers^
+        self.v_layers = v_layers^
+        self.block_size = block_size
+        self.cur_len = 0
+
+    @staticmethod
+    def create(ctx: DeviceContext, cfg: GPTConfig) raises -> KVCache:
+        var ks = List[GpuTensor]()
+        var vs = List[GpuTensor]()
+        var hs = cfg.n_embd // cfg.n_head
+        for _ in range(cfg.n_layer):
+            ks.append(GpuTensor.zeros(ctx, cfg.n_head, cfg.block_size, hs))
+            vs.append(GpuTensor.zeros(ctx, cfg.n_head, cfg.block_size, hs))
+        return KVCache(ks^, vs^, cfg.block_size)
+
+    def reset(mut self):
+        self.cur_len = 0
 
 
 def _lcg_next(mut state: UInt64) -> UInt64:
@@ -1262,3 +1422,186 @@ struct GPT(Movable):
             not self.config.use_rope,
         )
         ctx.synchronize()
+
+    def forward_kv_step(
+        mut self,
+        ctx: DeviceContext,
+        token_id: Int32,
+        pos: Int,
+        mut cache: KVCache,
+    ) raises -> List[Float32]:
+        """Run single-token (`B=1, T=1`) incremental forward pass using `cache`, returning logits `[vocab_size]`."""
+        if pos < 0 or pos >= self.config.block_size:
+            raise Error("GPT.forward_kv_step: pos out of range [0, block_size)")
+        var C = self.config.n_embd
+        var H = self.config.n_head
+        var hs = C // H
+        var V = self.config.vocab_size
+        var scale = Float32(1.0) / sqrt(Float32(hs))
+        var has_bias = self.config.bias
+
+        if self.config.use_rope:
+            ctx.enqueue_function[_single_embed_kernel[False]](
+                self.params.wte.device_buffer,
+                self.params.wpe.device_buffer,
+                self.emb_drop.device_buffer,
+                token_id,
+                Int32(pos),
+                Int32(C),
+                grid_dim=ceildiv(C, MODEL_BLOCK),
+                block_dim=MODEL_BLOCK,
+            )
+        else:
+            ctx.enqueue_function[_single_embed_kernel[True]](
+                self.params.wte.device_buffer,
+                self.params.wpe.device_buffer,
+                self.emb_drop.device_buffer,
+                token_id,
+                Int32(pos),
+                Int32(C),
+                grid_dim=ceildiv(C, MODEL_BLOCK),
+                block_dim=MODEL_BLOCK,
+            )
+
+        for l in range(self.config.n_layer):
+            if l == 0:
+                ctx.enqueue_copy(self.blocks_act[l].res2.device_buffer, self.emb_drop.device_buffer)
+            else:
+                ctx.enqueue_copy(
+                    self.blocks_act[l].res2.device_buffer,
+                    self.blocks_act[l - 1].res2.device_buffer,
+                )
+
+            layernorm_fwd(
+                ctx,
+                self.blocks_act[l].res2,
+                self.params.blocks[l].ln1_w,
+                self.params.blocks[l].ln1_b,
+                self.blocks_act[l].ln1_out,
+                self.blocks_act[l].ln1_mean,
+                self.blocks_act[l].ln1_rstd,
+                1,
+                C,
+                1e-5,
+                has_bias,
+            )
+            matmul_nt(
+                ctx,
+                self.blocks_act[l].ln1_out,
+                self.params.blocks[l].c_attn_w,
+                self.d_qkv,
+                1,
+                3 * C,
+                C,
+            )
+            if has_bias:
+                add_bias_fwd(ctx, self.d_qkv, self.params.blocks[l].c_attn_b, 1, 3 * C)
+
+            ctx.enqueue_function[_qkv_split_kernel](
+                self.d_qkv.device_buffer,
+                self.blocks_act[l].q.device_buffer,
+                self.blocks_act[l].k.device_buffer,
+                self.blocks_act[l].v.device_buffer,
+                Int32(1),
+                Int32(1),
+                Int32(H),
+                Int32(hs),
+                grid_dim=ceildiv(C, MODEL_BLOCK),
+                block_dim=MODEL_BLOCK,
+            )
+            if self.config.use_rope:
+                rope_fwd(ctx, self.blocks_act[l].q, 1, H, 1, hs, pos, self.config.rope_theta)
+                rope_fwd(ctx, self.blocks_act[l].k, 1, H, 1, hs, pos, self.config.rope_theta)
+
+            ctx.enqueue_function[_kv_cache_append_kernel](
+                self.blocks_act[l].k.device_buffer,
+                self.blocks_act[l].v.device_buffer,
+                cache.k_layers[l].device_buffer,
+                cache.v_layers[l].device_buffer,
+                Int32(pos),
+                Int32(cache.block_size),
+                Int32(H),
+                Int32(hs),
+                grid_dim=ceildiv(C, MODEL_BLOCK),
+                block_dim=MODEL_BLOCK,
+            )
+            ctx.enqueue_function[_kv_cache_attn_kernel](
+                self.blocks_act[l].q.device_buffer,
+                cache.k_layers[l].device_buffer,
+                cache.v_layers[l].device_buffer,
+                self.blocks_act[l].att_out.device_buffer,
+                Int32(pos),
+                Int32(cache.block_size),
+                Int32(hs),
+                scale,
+                grid_dim=H,
+                block_dim=128,
+            )
+            matmul_nt(
+                ctx,
+                self.blocks_act[l].att_out,
+                self.params.blocks[l].c_proj_w,
+                self.d_res,
+                1,
+                C,
+                C,
+            )
+            if has_bias:
+                add_bias_fwd(ctx, self.d_res, self.params.blocks[l].c_proj_b, 1, C)
+            add_into(ctx, self.blocks_act[l].res2, self.d_res, self.blocks_act[l].res1)
+
+            layernorm_fwd(
+                ctx,
+                self.blocks_act[l].res1,
+                self.params.blocks[l].ln2_w,
+                self.params.blocks[l].ln2_b,
+                self.blocks_act[l].ln2_out,
+                self.blocks_act[l].ln2_mean,
+                self.blocks_act[l].ln2_rstd,
+                1,
+                C,
+                1e-5,
+                has_bias,
+            )
+            matmul_nt(
+                ctx,
+                self.blocks_act[l].ln2_out,
+                self.params.blocks[l].mlp_fc_w,
+                self.blocks_act[l].mlp_fc,
+                1,
+                4 * C,
+                C,
+            )
+            if has_bias:
+                add_bias_fwd(ctx, self.blocks_act[l].mlp_fc, self.params.blocks[l].mlp_fc_b, 1, 4 * C)
+            gelu_fwd(ctx, self.blocks_act[l].mlp_fc, self.blocks_act[l].mlp_gelu)
+            matmul_nt(
+                ctx,
+                self.blocks_act[l].mlp_gelu,
+                self.params.blocks[l].mlp_proj_w,
+                self.d_res,
+                1,
+                C,
+                4 * C,
+            )
+            if has_bias:
+                add_bias_fwd(ctx, self.d_res, self.params.blocks[l].mlp_proj_b, 1, C)
+            add_into(ctx, self.blocks_act[l].res1, self.d_res, self.blocks_act[l].res2)
+
+        var last_idx = self.config.n_layer - 1
+        layernorm_fwd(
+            ctx,
+            self.blocks_act[last_idx].res2,
+            self.params.ln_f_w,
+            self.params.ln_f_b,
+            self.ln_f_out,
+            self.ln_f_mean,
+            self.ln_f_rstd,
+            1,
+            C,
+            1e-5,
+            has_bias,
+        )
+        matmul_nt(ctx, self.ln_f_out, self.params.wte, self.logits, 1, V, C)
+        cache.cur_len = pos + 1
+        return self.logits.slice_to_host(ctx, 0, V)

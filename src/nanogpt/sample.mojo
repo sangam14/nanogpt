@@ -4,7 +4,7 @@ from std.math import exp
 from std.sys import argv
 from max.gpu.host import DeviceContext
 from nanogpt.data import CharTokenizer
-from nanogpt.model import GPT
+from nanogpt.model import GPT, KVCache
 from nanogpt.checkpoint import load_checkpoint
 
 
@@ -111,6 +111,51 @@ def generate_tokens(
             last_row, 0, V, temperature, top_k, rng
         )
         seq.append(next_tok)
+    return seq^
+
+
+def generate_tokens_kv(
+    ctx: DeviceContext,
+    mut gpt: GPT,
+    prompt: List[Int32],
+    max_new_tokens: Int,
+    temperature: Float32,
+    top_k: Int,
+    seed: UInt64,
+) raises -> List[Int32]:
+    """Generate `max_new_tokens` autoregressively using O(T) KV caching."""
+    var seq = prompt.copy()
+    if len(seq) == 0:
+        seq.append(Int32(0))
+    var rng = seed
+    var V = gpt.config.vocab_size
+    var block_size = gpt.config.block_size
+    var cache = KVCache.create(ctx, gpt.config)
+
+    # Prefill prompt tokens into KV cache
+    var last_logits = List[Float32]()
+    var start = 0
+    if len(seq) > block_size:
+        start = len(seq) - block_size
+    var pos = 0
+    for i in range(start, len(seq)):
+        last_logits = gpt.forward_kv_step(ctx, seq[i], pos, cache)
+        pos += 1
+
+    for _ in range(max_new_tokens):
+        var next_tok = _sample_next_token(last_logits, 0, V, temperature, top_k, rng)
+        seq.append(next_tok)
+        if pos >= block_size:
+            # Reset cache on context overflow using sliding window
+            cache.reset()
+            var w_start = len(seq) - block_size + 1
+            pos = 0
+            for j in range(w_start, len(seq)):
+                last_logits = gpt.forward_kv_step(ctx, seq[j], pos, cache)
+                pos += 1
+        else:
+            last_logits = gpt.forward_kv_step(ctx, next_tok, pos, cache)
+            pos += 1
     return seq^
 
 
