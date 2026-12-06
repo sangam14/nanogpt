@@ -402,9 +402,12 @@ def _upload_int32(
     ctx: DeviceContext, vals: List[Int32], mut dst: DeviceBuffer[DType.int32]
 ) raises:
     var n = len(vals)
-    var h = ctx.enqueue_create_host_buffer[DType.int32](n)
+    var cap = len(dst)
+    var h = ctx.enqueue_create_host_buffer[DType.int32](cap)
     for i in range(n):
         h[i] = vals[i]
+    for i in range(n, cap):
+        h[i] = 0
     ctx.enqueue_copy(dst, h)
     ctx.synchronize()
 
