@@ -6,6 +6,7 @@ from nanogpt.architectures.mlp_mixer import MLPMixerConfig, MLPMixer, step_mixer
 from nanogpt.architectures.rnn_lstm import RNNConfig, RNNLM, step_rnn_adamw, LSTMLM, step_lstm_adamw
 from nanogpt.architectures.resnet import ResNetConfig, ResNet, step_resnet_adamw
 from nanogpt.architectures.dit import DiTConfig, DiT, step_dit_adamw
+from nanogpt.architectures.moe import MoEConfig, MoELM, step_moe_adamw
 
 
 def test_mlp_mixer(ctx: DeviceContext) raises:
@@ -228,10 +229,73 @@ def test_dit(ctx: DeviceContext) raises:
         raise Error("DiT failed to overfit MSE: " + String(l_dit))
 
 
+def test_moe(ctx: DeviceContext) raises:
+    var cfg = MoEConfig(
+        vocab_size=16, block_size=8, n_layer=2, n_head=2, n_embd=16,
+        n_experts=4, top_k=2, aux_loss_coeff=0.01,
+    )
+    var B = 2
+    var m = MoELM.create(ctx, cfg, B)
+    m.init_weights(ctx, 42)
+
+    var tokens = List[Int32]()
+    var targets = List[Int32]()
+    for b in range(B):
+        for t in range(cfg.block_size):
+            tokens.append(Int32((b * 3 + t) % cfg.vocab_size))
+            targets.append(Int32((b * 3 + t + 1) % cfg.vocab_size))
+
+    # Finite-difference check on router gate_w[0]
+    var base_loss = m.forward_loss(ctx, tokens, targets)
+    m.backward(ctx, tokens)
+    ctx.synchronize()
+    var grad_gate = m.blocks[0].d_gate_w.to_host(ctx)
+    var eps = Float32(1e-3)
+    var max_err = Float32(0.0)
+    var gate_host = m.blocks[0].gate_w.to_host(ctx)
+    for idx in range(4):
+        var orig = gate_host[idx]
+        gate_host[idx] = orig + eps
+        ctx.enqueue_copy(m.blocks[0].gate_w.device_buffer, gate_host.unsafe_ptr())
+        var lp = m.forward_loss(ctx, tokens, targets)
+        gate_host[idx] = orig - eps
+        ctx.enqueue_copy(m.blocks[0].gate_w.device_buffer, gate_host.unsafe_ptr())
+        var lm = m.forward_loss(ctx, tokens, targets)
+        gate_host[idx] = orig
+        ctx.enqueue_copy(m.blocks[0].gate_w.device_buffer, gate_host.unsafe_ptr())
+        var fd = (lp - lm) / (Float32(2.0) * eps)
+        var err = abs(fd - grad_gate[idx])
+        if err > max_err:
+            max_err = err
+    print("  [MoE] router gate grad max_err =", max_err)
+    if max_err > 5e-2:
+        raise Error("MoE router gate gradient mismatch!")
+
+    # Overfit test
+    var tcfg = TrainConfig(
+        learning_rate=3e-3, min_lr=3e-3, warmup_iters=0, max_iters=60,
+        weight_decay=0.0, beta1=0.9, beta2=0.999,
+    )
+    var first_loss = Float32(0.0)
+    var last_loss = Float32(0.0)
+    for step in range(60):
+        var loss = m.forward_loss(ctx, tokens, targets)
+        if step == 0:
+            first_loss = loss
+        last_loss = loss
+        m.backward(ctx, tokens)
+        var lr = get_lr(step + 1, tcfg)
+        step_moe_adamw(ctx, m, lr, tcfg.beta1, tcfg.beta2, Float32(1e-8), tcfg.weight_decay, step + 1)
+    print("  [MoE] step 0 loss =", first_loss, "step 59 loss =", last_loss)
+    if not (last_loss < first_loss * 0.35):
+        raise Error("MoE failed to overfit!")
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_mlp_mixer(ctx)
     test_rnn_and_lstm(ctx)
     test_resnet(ctx)
     test_dit(ctx)
+    test_moe(ctx)
     print("test_architectures PASSED!")
