@@ -4,6 +4,8 @@ from nanogpt.config import GPTConfig
 from nanogpt.tensor import GpuTensor
 from nanogpt.kernels.rope import rope_fwd, rope_bwd
 from nanogpt.model import GPT, KVCache
+from nanogpt.sample import generate_tokens_kv
+from nanogpt.speculative import speculative_generate
 
 
 def test_rope_parity(ctx: DeviceContext) raises:
@@ -158,9 +160,56 @@ def test_kv_cache_parity(ctx: DeviceContext) raises:
     _check_kv_parity_for_cfg(ctx, True)
 
 
+def test_speculative_decoding_greedy_parity(ctx: DeviceContext) raises:
+    var target_cfg = GPTConfig(
+        block_size=32,
+        vocab_size=11,
+        n_layer=2,
+        n_head=2,
+        n_embd=16,
+        dropout=0.0,
+        bias=True,
+        use_rope=True,
+    )
+    var draft_cfg = GPTConfig(
+        block_size=32,
+        vocab_size=11,
+        n_layer=1,
+        n_head=2,
+        n_embd=16,
+        dropout=0.0,
+        bias=True,
+        use_rope=True,
+    )
+    var target = GPT.create(ctx, target_cfg, batch_size=1, seq_len=32)
+    target.init_weights(ctx, 101)
+    var draft = GPT.create(ctx, draft_cfg, batch_size=1, seq_len=32)
+    draft.init_weights(ctx, 202)
+
+    var prompt = List[Int32]()
+    prompt.append(1); prompt.append(3); prompt.append(5)
+
+    var ref_seq = generate_tokens_kv(ctx, target, prompt, 12, 0.0, 0, 42)
+    var spec_seq = speculative_generate(ctx, target, draft, prompt, 12, 4, 0.0, 0, 42)
+
+    if len(spec_seq) != len(ref_seq):
+        raise Error("Speculative length mismatch")
+    for i in range(len(ref_seq)):
+        if spec_seq[i] != ref_seq[i]:
+            raise Error(
+                "Speculative greedy mismatch at pos "
+                + String(i)
+                + ": spec="
+                + String(spec_seq[i])
+                + " ref="
+                + String(ref_seq[i])
+            )
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_rope_parity(ctx)
     test_gpt_rope_finite_diff(ctx)
     test_kv_cache_parity(ctx)
+    test_speculative_decoding_greedy_parity(ctx)
     print("test_rope_kv_spec PASSED!")
