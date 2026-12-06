@@ -1,0 +1,56 @@
+# 01 — Architecture & Data Flow
+
+This repository is a from-scratch rewrite of [karpathy/nanoGPT](https://github.com/karpathy/nanoGPT) in **Mojo**, executing all tensor math on Apple Silicon's **Metal GPU** without PyTorch or high-level graph frameworks.
+
+## File-by-File Map (nanoGPT → Mojo)
+
+| `karpathy/nanoGPT` | `nanogpt` (Mojo + Metal) | Responsibility |
+|---|---|---|
+| `data/shakespeare_char/prepare.py` | [prepare.py](../data/shakespeare_char/prepare.py) | Downloads TinyShakespeare, writes `train.bin`, `val.bin` (`uint16`), `meta.json` |
+| `data/openwebtext/prepare.py` | [prepare.py](../data/gpt2/prepare.py) | Offline `tiktoken` GPT-2 BPE binary dataset prep |
+| `model.py` (`GPTConfig`) | [config.mojo](../src/nanogpt/config.mojo) | `GPTConfig` & `TrainConfig` hyperparameters |
+| PyTorch `Tensor` | [tensor.mojo](../src/nanogpt/tensor.mojo) | `GpuTensor` wrapping Metal `DeviceBuffer[DType.float32]` |
+| `model.py` (`GPT`) | [model.mojo](../src/nanogpt/model.mojo) | `GPTParameters`, `BlockActivations`, explicit `forward()` & `backward()` |
+| `train.py` | [train.mojo](../src/nanogpt/train.mojo) | `AdamWState`, cosine LR decay, grad clipping, eval & checkpointing |
+| `sample.py` | [sample.mojo](../src/nanogpt/sample.mojo) | Autoregressive generation with `temperature` and `top_k` |
+| `bench.py` | [bench.mojo](../src/nanogpt/bench.mojo) | Step timing (`ms/iter`) and throughput (`tok/s`) |
+| `GPT2.from_pretrained` | [export_gpt2.py](../scripts/export_gpt2.py) | Exports HuggingFace GPT-2 weights to `NGPT` binary format |
+
+## Transformer Data Flow & Tensor Shapes
+
+Let `B` = batch size, `T` = sequence length (`T <= block_size`), `C` = `n_embd`, `H` = `n_head`, `hs = C / H` (head size), `V` = `vocab_size`.
+
+```mermaid
+flowchart TD
+    IDX["idx [B, T] (int32)"] --> EMB["embedding_fwd: wte[V,C] + wpe[T,C] -> [B*T, C]"]
+    EMB --> DROP0["dropout_fwd (Philox-2x32)"]
+    DROP0 --> BLOCK["Transformer Block x n_layer"]
+    subgraph BLOCK["Transformer Block (Pre-Norm)"]
+        direction TB
+        LN1["layernorm_fwd -> [B*T, C]"] --> QKV["c_attn: matmul_nt -> [B*T, 3*C]"]
+        QKV --> SPLIT["_qkv_split_kernel -> Q, K, V [B*H, T, hs]"]
+        SPLIT --> ATT["scores = Q @ K^T -> causal_softmax_fwd -> dropout_fwd -> probs @ V"]
+        ATT --> MERGE["_heads_merge_kernel -> [B*T, C]"]
+        MERGE --> CPROJ["c_proj + dropout + residual add -> res1 [B*T, C]"]
+        CPROJ --> LN2["layernorm_fwd -> [B*T, C]"]
+        LN2 --> MLP["mlp_fc [B*T, 4C] -> gelu_fwd -> mlp_proj [B*T, C] + dropout + residual -> res2"]
+    end
+    BLOCK --> LNF["Final layernorm_fwd -> ln_f_out [B*T, C]"]
+    LNF --> HEAD["Tied LM Head: ln_f_out @ wte^T -> logits [B*T, V]"]
+    HEAD --> LOSS["cross_entropy_fwd_bwd -> scalar loss + dlogits [B*T, V]"]
+```
+
+## Why Explicit Forward & Backward (No Autograd Tape)
+
+Instead of building a dynamic autograd graph per step, `GPT` pre-allocates:
+1. `params: GPTParameters` — all weights on the Metal GPU.
+2. `grads: GPTParameters` — matching gradient buffers on the Metal GPU.
+3. `blocks_act: List[BlockActivations]` — static intermediate buffers (`ln1_mean`, `ln1_rstd`, `q`, `k`, `v`, `att_probs`, `mlp_fc`, dropout masks, etc.).
+
+During training, **zero GPU memory is allocated inside the inner step loop**. Every forward intermediate needed for the chain rule is already sitting in `blocks_act[l]`, and `GPT.backward()` walks the layers in reverse (`n_layer - 1` down to `0`).
+
+## Weight Tying (`wte` ↔ `lm_head`)
+
+Just like GPT-2 and `nanoGPT`, the input token embedding matrix `wte[V, C]` is reused as the output projection matrix (`logits = ln_f_out @ wte^T`). During `backward()`:
+1. The LM head accumulates `dlogits^T @ ln_f_out` into `grads.wte` via `matmul_tn(..., accumulate=True)`.
+2. `embedding_bwd` then accumulates the input embedding gradients into the same `grads.wte` buffer.
