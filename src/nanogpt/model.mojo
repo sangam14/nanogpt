@@ -19,7 +19,7 @@ from nanogpt.kernels.elementwise import (
 from nanogpt.kernels.layernorm import layernorm_fwd, layernorm_bwd
 from nanogpt.kernels.attention import causal_softmax_fwd, causal_softmax_bwd
 from nanogpt.kernels.embedding import embedding_fwd, embedding_bwd
-from nanogpt.kernels.loss import cross_entropy_fwd_bwd
+from nanogpt.kernels.loss import cross_entropy_fwd_bwd_inplace
 
 comptime MODEL_BLOCK = 256
 
@@ -284,23 +284,41 @@ struct GPTParameters(Movable):
         )
 
 
+struct AdamWState(Movable):
+    """First and second moment buffers (`m`, `v`) matching `GPTParameters`."""
+
+    var m: GPTParameters
+    var v: GPTParameters
+
+    def __init__(out self, var m: GPTParameters, var v: GPTParameters):
+        self.m = m^
+        self.v = v^
+
+    @staticmethod
+    def create(ctx: DeviceContext, cfg: GPTConfig) raises -> AdamWState:
+        return AdamWState(
+            GPTParameters.zeros(ctx, cfg), GPTParameters.zeros(ctx, cfg)
+        )
+
+
 struct BlockActivations(Movable):
-    """Cached forward-pass intermediates for one Transformer block."""
+    """Cached forward-pass intermediates for one Transformer block.
+
+    Only tensors needed later in `backward()` are stored per layer; transient
+    intermediates (`qkv`, `att_scores`, `att_out_heads`, `proj_out`, `mlp_proj`)
+    live as single shared scratch buffers on `GPT`.
+    """
 
     var ln1_out: GpuTensor
     var ln1_mean: GpuTensor
     var ln1_rstd: GpuTensor
-    var qkv: GpuTensor
     var q: GpuTensor
     var k: GpuTensor
     var v: GpuTensor
-    var att_scores: GpuTensor
     var att_probs: GpuTensor
     var att_probs_drop: GpuTensor
     var att_drop_mask: GpuTensor
-    var att_out_heads: GpuTensor
     var att_out: GpuTensor
-    var proj_out: GpuTensor
     var proj_drop_mask: GpuTensor
     var res1: GpuTensor
     var ln2_out: GpuTensor
@@ -308,7 +326,6 @@ struct BlockActivations(Movable):
     var ln2_rstd: GpuTensor
     var mlp_fc: GpuTensor
     var mlp_gelu: GpuTensor
-    var mlp_proj: GpuTensor
     var mlp_drop_mask: GpuTensor
     var res2: GpuTensor
 
@@ -317,17 +334,13 @@ struct BlockActivations(Movable):
         var ln1_out: GpuTensor,
         var ln1_mean: GpuTensor,
         var ln1_rstd: GpuTensor,
-        var qkv: GpuTensor,
         var q: GpuTensor,
         var k: GpuTensor,
         var v: GpuTensor,
-        var att_scores: GpuTensor,
         var att_probs: GpuTensor,
         var att_probs_drop: GpuTensor,
         var att_drop_mask: GpuTensor,
-        var att_out_heads: GpuTensor,
         var att_out: GpuTensor,
-        var proj_out: GpuTensor,
         var proj_drop_mask: GpuTensor,
         var res1: GpuTensor,
         var ln2_out: GpuTensor,
@@ -335,24 +348,19 @@ struct BlockActivations(Movable):
         var ln2_rstd: GpuTensor,
         var mlp_fc: GpuTensor,
         var mlp_gelu: GpuTensor,
-        var mlp_proj: GpuTensor,
         var mlp_drop_mask: GpuTensor,
         var res2: GpuTensor,
     ):
         self.ln1_out = ln1_out^
         self.ln1_mean = ln1_mean^
         self.ln1_rstd = ln1_rstd^
-        self.qkv = qkv^
         self.q = q^
         self.k = k^
         self.v = v^
-        self.att_scores = att_scores^
         self.att_probs = att_probs^
         self.att_probs_drop = att_probs_drop^
         self.att_drop_mask = att_drop_mask^
-        self.att_out_heads = att_out_heads^
         self.att_out = att_out^
-        self.proj_out = proj_out^
         self.proj_drop_mask = proj_drop_mask^
         self.res1 = res1^
         self.ln2_out = ln2_out^
@@ -360,7 +368,6 @@ struct BlockActivations(Movable):
         self.ln2_rstd = ln2_rstd^
         self.mlp_fc = mlp_fc^
         self.mlp_gelu = mlp_gelu^
-        self.mlp_proj = mlp_proj^
         self.mlp_drop_mask = mlp_drop_mask^
         self.res2 = res2^
 
@@ -374,16 +381,12 @@ struct BlockActivations(Movable):
             GpuTensor.zeros(ctx, BT, C),
             GpuTensor.zeros(ctx, BT),
             GpuTensor.zeros(ctx, BT),
-            GpuTensor.zeros(ctx, BT, 3 * C),
             GpuTensor.zeros(ctx, B * H, T, hs),
             GpuTensor.zeros(ctx, B * H, T, hs),
             GpuTensor.zeros(ctx, B * H, T, hs),
             GpuTensor.zeros(ctx, B * H, T, T),
             GpuTensor.zeros(ctx, B * H, T, T),
             GpuTensor.zeros(ctx, B * H, T, T),
-            GpuTensor.zeros(ctx, B * H, T, T),
-            GpuTensor.zeros(ctx, B * H, T, hs),
-            GpuTensor.zeros(ctx, BT, C),
             GpuTensor.zeros(ctx, BT, C),
             GpuTensor.zeros(ctx, BT, C),
             GpuTensor.zeros(ctx, BT, C),
@@ -392,7 +395,6 @@ struct BlockActivations(Movable):
             GpuTensor.zeros(ctx, BT),
             GpuTensor.zeros(ctx, BT, 4 * C),
             GpuTensor.zeros(ctx, BT, 4 * C),
-            GpuTensor.zeros(ctx, BT, C),
             GpuTensor.zeros(ctx, BT, C),
             GpuTensor.zeros(ctx, BT, C),
         )
@@ -431,9 +433,7 @@ struct GPT(Movable):
     var ln_f_mean: GpuTensor
     var ln_f_rstd: GpuTensor
     var logits: GpuTensor
-    var probs: GpuTensor
-    var dlogits: GpuTensor
-    # Scratch buffers reused during backward pass
+    # Scratch buffers reused during forward & backward passes
     var d_res: GpuTensor
     var d_res_tmp: GpuTensor
     var d_ln: GpuTensor
@@ -466,8 +466,6 @@ struct GPT(Movable):
         var ln_f_mean: GpuTensor,
         var ln_f_rstd: GpuTensor,
         var logits: GpuTensor,
-        var probs: GpuTensor,
-        var dlogits: GpuTensor,
         var d_res: GpuTensor,
         var d_res_tmp: GpuTensor,
         var d_ln: GpuTensor,
@@ -499,8 +497,6 @@ struct GPT(Movable):
         self.ln_f_mean = ln_f_mean^
         self.ln_f_rstd = ln_f_rstd^
         self.logits = logits^
-        self.probs = probs^
-        self.dlogits = dlogits^
         self.d_res = d_res^
         self.d_res_tmp = d_res_tmp^
         self.d_ln = d_ln^
@@ -561,8 +557,6 @@ struct GPT(Movable):
             GpuTensor.zeros(ctx, BT, C),
             GpuTensor.zeros(ctx, BT),
             GpuTensor.zeros(ctx, BT),
-            GpuTensor.zeros(ctx, BT, V),
-            GpuTensor.zeros(ctx, BT, V),
             GpuTensor.zeros(ctx, BT, V),
             GpuTensor.zeros(ctx, BT, C),
             GpuTensor.zeros(ctx, BT, C),
@@ -711,23 +705,23 @@ struct GPT(Movable):
                 1e-5,
                 has_bias,
             )
-            # 2. QKV projection: [BT, C] @ [3C, C]^T -> [BT, 3C]
+            # 2. QKV projection: [BT, C] @ [3C, C]^T -> [BT, 3C] (shared d_qkv scratch)
             matmul_nt(
                 ctx,
                 self.blocks_act[l].ln1_out,
                 self.params.blocks[l].c_attn_w,
-                self.blocks_act[l].qkv,
+                self.d_qkv,
                 BT,
                 3 * C,
                 C,
             )
             if has_bias:
                 add_bias_fwd(
-                    ctx, self.blocks_act[l].qkv, self.params.blocks[l].c_attn_b, BT, 3 * C
+                    ctx, self.d_qkv, self.params.blocks[l].c_attn_b, BT, 3 * C
                 )
             # 3. Split Q, K, V into [B*H, T, hs]
             ctx.enqueue_function[_qkv_split_kernel](
-                self.blocks_act[l].qkv.device_buffer,
+                self.d_qkv.device_buffer,
                 self.blocks_act[l].q.device_buffer,
                 self.blocks_act[l].k.device_buffer,
                 self.blocks_act[l].v.device_buffer,
@@ -738,12 +732,12 @@ struct GPT(Movable):
                 grid_dim=ceildiv(BT * C, MODEL_BLOCK),
                 block_dim=MODEL_BLOCK,
             )
-            # 4. Attention scores = Q @ K^T: [B*H, T, hs] @ [B*H, T, hs]^T -> [B*H, T, T]
+            # 4. Attention scores = Q @ K^T: [B*H, T, hs] @ [B*H, T, hs]^T -> [B*H, T, T] (shared d_att_scores scratch)
             matmul_nt(
                 ctx,
                 self.blocks_act[l].q,
                 self.blocks_act[l].k,
-                self.blocks_act[l].att_scores,
+                self.d_att_scores,
                 T,
                 T,
                 hs,
@@ -752,7 +746,7 @@ struct GPT(Movable):
             # 5. Causal scaled softmax + attention dropout
             causal_softmax_fwd(
                 ctx,
-                self.blocks_act[l].att_scores,
+                self.d_att_scores,
                 self.blocks_act[l].att_probs,
                 B,
                 H,
@@ -768,12 +762,12 @@ struct GPT(Movable):
                 seed + UInt64(100 + l * 10),
                 train_mode,
             )
-            # 6. Attention output = att_probs_drop @ V -> [B*H, T, hs]
+            # 6. Attention output = att_probs_drop @ V -> [B*H, T, hs] (shared d_att_out_heads scratch)
             matmul_nn(
                 ctx,
                 self.blocks_act[l].att_probs_drop,
                 self.blocks_act[l].v,
-                self.blocks_act[l].att_out_heads,
+                self.d_att_out_heads,
                 T,
                 hs,
                 T,
@@ -781,7 +775,7 @@ struct GPT(Movable):
             )
             # 7. Merge heads [B*H, T, hs] -> [BT, C]
             ctx.enqueue_function[_heads_merge_kernel](
-                self.blocks_act[l].att_out_heads.device_buffer,
+                self.d_att_out_heads.device_buffer,
                 self.blocks_act[l].att_out.device_buffer,
                 Int32(B),
                 Int32(T),
@@ -790,23 +784,23 @@ struct GPT(Movable):
                 grid_dim=ceildiv(BT * C, MODEL_BLOCK),
                 block_dim=MODEL_BLOCK,
             )
-            # 8. Output projection + dropout + residual
+            # 8. Output projection + dropout + residual (shared d_res scratch)
             matmul_nt(
                 ctx,
                 self.blocks_act[l].att_out,
                 self.params.blocks[l].c_proj_w,
-                self.blocks_act[l].proj_out,
+                self.d_res,
                 BT,
                 C,
                 C,
             )
             if has_bias:
                 add_bias_fwd(
-                    ctx, self.blocks_act[l].proj_out, self.params.blocks[l].c_proj_b, BT, C
+                    ctx, self.d_res, self.params.blocks[l].c_proj_b, BT, C
                 )
             dropout_fwd(
                 ctx,
-                self.blocks_act[l].proj_out,
+                self.d_res,
                 self.d_res_tmp,
                 self.blocks_act[l].proj_drop_mask,
                 drop_p,
@@ -829,7 +823,7 @@ struct GPT(Movable):
                 1e-5,
                 has_bias,
             )
-            # 10. MLP: c_fc -> GELU -> c_proj -> dropout -> residual
+            # 10. MLP: c_fc -> GELU -> c_proj -> dropout -> residual (shared d_res scratch)
             matmul_nt(
                 ctx,
                 self.blocks_act[l].ln2_out,
@@ -848,18 +842,18 @@ struct GPT(Movable):
                 ctx,
                 self.blocks_act[l].mlp_gelu,
                 self.params.blocks[l].mlp_proj_w,
-                self.blocks_act[l].mlp_proj,
+                self.d_res,
                 BT,
                 C,
                 4 * C,
             )
             if has_bias:
                 add_bias_fwd(
-                    ctx, self.blocks_act[l].mlp_proj, self.params.blocks[l].mlp_proj_b, BT, C
+                    ctx, self.d_res, self.params.blocks[l].mlp_proj_b, BT, C
                 )
             dropout_fwd(
                 ctx,
-                self.blocks_act[l].mlp_proj,
+                self.d_res,
                 self.d_res_tmp,
                 self.blocks_act[l].mlp_drop_mask,
                 drop_p,
@@ -892,8 +886,8 @@ struct GPT(Movable):
         if len(targets) != BT:
             raise Error("GPT.forward: targets length must match idx length")
         _upload_int32(ctx, targets, self.targets_gpu)
-        return cross_entropy_fwd_bwd(
-            ctx, self.logits, self.targets_gpu, self.probs, self.dlogits, B, T, V
+        return cross_entropy_fwd_bwd_inplace(
+            ctx, self.logits, self.targets_gpu, B, T, V
         )
 
     def backward(mut self, ctx: DeviceContext) raises:
@@ -909,9 +903,9 @@ struct GPT(Movable):
         var has_bias = self.config.bias
         var drop_p = self.config.dropout
 
-        # 1. LM head backward (weight-tied to wte)
-        matmul_nn(ctx, self.dlogits, self.params.wte, self.d_ln, BT, C, V)
-        matmul_tn(ctx, self.dlogits, self.ln_f_out, self.grads.wte, V, C, BT, 1, True)
+        # 1. LM head backward (weight-tied to wte; self.logits holds dlogits in-place)
+        matmul_nn(ctx, self.logits, self.params.wte, self.d_ln, BT, C, V)
+        matmul_tn(ctx, self.logits, self.ln_f_out, self.grads.wte, V, C, BT, 1, True)
 
         # 2. Final LayerNorm backward
         var last_idx = self.config.n_layer - 1

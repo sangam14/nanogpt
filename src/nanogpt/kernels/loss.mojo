@@ -93,6 +93,110 @@ def _cross_entropy_fwd_bwd_kernel(
         v += CE_BLOCK
 
 
+def _cross_entropy_inplace_kernel(
+    logits_and_dlogits: Pointer[Float32, MutAnyOrigin],
+    targets: Pointer[Int32, ImmutAnyOrigin],
+    losses: Pointer[Float32, MutAnyOrigin],
+    V: Int32,
+    inv_bt: Float32,
+):
+    """In-place fused softmax + cross-entropy: reads logits, writes dlogits in-place."""
+    var sdata = stack_allocation[
+        CE_BLOCK, Float32, address_space = AddressSpace.SHARED
+    ]()
+    var r = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var v_i = Int(V)
+    var base = r * v_i
+
+    var local_max: Float32 = -1e30
+    var v = tid
+    while v < v_i:
+        var val = logits_and_dlogits[unsafe_offset = base + v]
+        if val > local_max:
+            local_max = val
+        v += CE_BLOCK
+    sdata[unsafe_offset=tid] = local_max
+    barrier()
+
+    var stride = CE_BLOCK // 2
+    while stride > 0:
+        if tid < stride:
+            var other = sdata[unsafe_offset = tid + stride]
+            if other > sdata[unsafe_offset=tid]:
+                sdata[unsafe_offset=tid] = other
+        barrier()
+        stride //= 2
+    var row_max = sdata[unsafe_offset=0]
+    barrier()
+
+    var local_sum: Float32 = 0.0
+    v = tid
+    while v < v_i:
+        var e = exp(logits_and_dlogits[unsafe_offset = base + v] - row_max)
+        logits_and_dlogits[unsafe_offset = base + v] = e
+        local_sum += e
+        v += CE_BLOCK
+    sdata[unsafe_offset=tid] = local_sum
+    barrier()
+
+    stride = CE_BLOCK // 2
+    while stride > 0:
+        if tid < stride:
+            sdata[unsafe_offset=tid] = (
+                sdata[unsafe_offset=tid] + sdata[unsafe_offset = tid + stride]
+            )
+        barrier()
+        stride //= 2
+    var inv_sum = Float32(1.0) / sdata[unsafe_offset=0]
+    barrier()
+
+    if tid == 0:
+        losses[unsafe_offset=r] = 0.0
+    var tgt = Int(targets[unsafe_offset=r])
+    v = tid
+    while v < v_i:
+        var p = logits_and_dlogits[unsafe_offset = base + v] * inv_sum
+        var indicator = Float32(1.0) if v == tgt else Float32(0.0)
+        logits_and_dlogits[unsafe_offset = base + v] = (p - indicator) * inv_bt
+        if v == tgt:
+            var clamped = p if p > Float32(1e-30) else Float32(1e-30)
+            losses[unsafe_offset=r] = -log(clamped)
+        v += CE_BLOCK
+
+
+def cross_entropy_fwd_bwd_inplace(
+    ctx: DeviceContext,
+    mut logits: GpuTensor,
+    targets_gpu: DeviceBuffer[DType.int32],
+    B: Int,
+    T: Int,
+    V: Int,
+) raises -> Float32:
+    """In-place fused softmax + cross-entropy, overwriting `logits` with `dlogits`."""
+    var bt = B * T
+    var inv_bt = Float32(1.0) / Float32(bt)
+    var losses_dev = ctx.enqueue_create_buffer[DType.float32](bt)
+    var losses_host = ctx.enqueue_create_host_buffer[DType.float32](bt)
+
+    ctx.enqueue_function[_cross_entropy_inplace_kernel](
+        logits.device_buffer,
+        targets_gpu,
+        losses_dev,
+        Int32(V),
+        inv_bt,
+        grid_dim=bt,
+        block_dim=CE_BLOCK,
+    )
+    ctx.enqueue_copy(losses_host, losses_dev)
+    ctx.synchronize()
+
+    var total_loss: Float32 = 0.0
+    for i in range(bt):
+        total_loss += losses_host[i]
+    return total_loss * inv_bt
+
+
 def cross_entropy_fwd_bwd(
     ctx: DeviceContext,
     logits: GpuTensor,

@@ -7,26 +7,9 @@ from max.gpu.host import DeviceContext
 from nanogpt.config import GPTConfig, TrainConfig
 from nanogpt.data import Dataset, CharTokenizer
 from nanogpt.tensor import GpuTensor
-from nanogpt.model import GPT, GPTParameters
+from nanogpt.model import GPT, GPTParameters, AdamWState
 from nanogpt.kernels.optimizer import grad_norm_sq_into, scale_tensor, adamw_step
-from nanogpt.checkpoint import save_checkpoint
-
-
-struct AdamWState(Movable):
-    """First and second moment buffers (`m`, `v`) matching `GPTParameters`."""
-
-    var m: GPTParameters
-    var v: GPTParameters
-
-    def __init__(out self, var m: GPTParameters, var v: GPTParameters):
-        self.m = m^
-        self.v = v^
-
-    @staticmethod
-    def create(ctx: DeviceContext, cfg: GPTConfig) raises -> AdamWState:
-        return AdamWState(
-            GPTParameters.zeros(ctx, cfg), GPTParameters.zeros(ctx, cfg)
-        )
+from nanogpt.checkpoint import save_checkpoint_with_opt, load_checkpoint_with_opt
 
 
 def get_lr(step: Int, tc: TrainConfig) -> Float32:
@@ -165,6 +148,7 @@ def main() raises:
     var lr = Float32(1e-3)
     var eval_interval = 100
     var grad_accum = 1
+    var resume_path = String("")
 
     var args = argv()
     var i = 1
@@ -175,6 +159,8 @@ def main() raises:
             data_dir = val
         elif flag == "--out":
             out_path = val
+        elif flag == "--resume":
+            resume_path = val
         elif flag == "--max-iters":
             max_iters = atol(val)
         elif flag == "--batch-size":
@@ -225,13 +211,21 @@ def main() raises:
     var gpt = GPT.create(ctx, cfg, batch_size, block_size)
     gpt.init_weights(ctx, tc.seed)
     var opt = AdamWState.create(ctx, cfg)
+    var start_step = 1
+    var best_val = Float32(1e30)
+    if resume_path != "":
+        var resumed = load_checkpoint_with_opt(ctx, resume_path, batch_size, block_size)
+        gpt = resumed[0]^
+        opt = resumed[1]^
+        start_step = resumed[2] + 1
+        best_val = resumed[3]
+        print("Resumed from " + resume_path + " at step " + String(start_step - 1))
 
     print("Training nanoGPT (Metal GPU): params=" + String(gpt.num_parameters()))
-    var rng = tc.seed
-    var best_val = Float32(1e30)
+    var rng = tc.seed + UInt64(start_step)
     var inv_accum = Float32(1.0) / Float32(grad_accum)
 
-    for step in range(1, max_iters + 1):
+    for step in range(start_step, max_iters + 1):
         var t0 = perf_counter_ns()
         gpt.zero_grad(ctx)
         var loss_accum: Float32 = 0.0
@@ -267,5 +261,5 @@ def main() raises:
             print("  [eval] step=" + String(step) + " val_loss=" + String(vloss))
             if vloss < best_val:
                 best_val = vloss
-                save_checkpoint(ctx, out_path, gpt, step, vloss)
+                save_checkpoint_with_opt(ctx, out_path, gpt, opt, step, vloss)
                 print("  [ckpt] saved to " + out_path)

@@ -4,7 +4,13 @@ from nanogpt.config import GPTConfig
 from nanogpt.tensor import GpuTensor
 from nanogpt.model import GPT
 from nanogpt.kernels.optimizer import grad_norm_sq, scale_tensor, adamw_step
-from nanogpt.checkpoint import save_checkpoint, load_checkpoint
+from nanogpt.train import AdamWState, step_adamw
+from nanogpt.checkpoint import (
+    save_checkpoint,
+    load_checkpoint,
+    save_checkpoint_with_opt,
+    load_checkpoint_with_opt,
+)
 
 
 def test_adamw_parity(ctx: DeviceContext) raises:
@@ -174,6 +180,34 @@ def test_checkpoint_auto_seq_len_and_validation(ctx: DeviceContext) raises:
         raise Error("Expected error on n_head=0 in checkpoint header")
 
 
+def test_checkpoint_with_optimizer_state(ctx: DeviceContext) raises:
+    var cfg = GPTConfig(block_size=8, vocab_size=11, n_layer=1, n_head=2, n_embd=16, dropout=0.0, bias=False)
+    var gpt = GPT.create(ctx, cfg, batch_size=1, seq_len=4)
+    gpt.init_weights(ctx, 123)
+    var opt = AdamWState.create(ctx, cfg)
+    # Put non-zero values into opt.m.wte and opt.v.wte
+    var m_vals = List[Float32]()
+    for i in range(gpt.params.wte.numel()):
+        m_vals.append(Float32(i) * 0.01)
+    var tmp_m = GpuTensor.from_host(ctx, m_vals, gpt.params.wte.d0, gpt.params.wte.d1)
+    ctx.enqueue_copy(opt.m.wte.device_buffer, tmp_m.device_buffer)
+    ctx.synchronize()
+
+    var ckpt_path = "/tmp/nanogpt_test_opt_ckpt.bin"
+    save_checkpoint_with_opt(ctx, ckpt_path, gpt, opt, 10, 2.5)
+
+    var res = load_checkpoint_with_opt(ctx, ckpt_path, batch_size=1, seq_len=4)
+    if res[2] != 10:
+        raise Error("Expected step 10")
+    var loaded_m = res[1].m.wte.to_host(ctx)
+    for i in range(len(m_vals)):
+        var diff = loaded_m[i] - m_vals[i]
+        if diff < 0.0:
+            diff = -diff
+        if diff >= 1e-6:
+            raise Error("Optimizer state m.wte mismatch at " + String(i))
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_adamw_parity(ctx)
@@ -181,4 +215,5 @@ def main() raises:
     test_checkpoint_roundtrip(ctx)
     test_checkpoint_invalid_magic(ctx)
     test_checkpoint_auto_seq_len_and_validation(ctx)
+    test_checkpoint_with_optimizer_state(ctx)
     print("test_optimizer_ckpt PASSED!")
