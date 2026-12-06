@@ -20,7 +20,9 @@ from nanogpt.tensor import GpuTensor
 comptime ATT_BLOCK = 128
 
 
-def _causal_softmax_fwd_kernel(
+def _softmax_fwd_kernel[
+    causal: Bool
+](
     scores: Pointer[Float32, ImmutAnyOrigin],
     probs: Pointer[Float32, MutAnyOrigin],
     T: Int32,
@@ -34,11 +36,12 @@ def _causal_softmax_fwd_kernel(
     var t_i = Int(T)
     var row = bh_row % t_i
     var base = bh_row * t_i
+    var max_col = row if causal else (t_i - 1)
 
-    # 1. Row-wise max over c <= row
+    # 1. Row-wise max over c <= max_col
     var local_max: Float32 = -1e30
     var c = tid
-    while c <= row:
+    while c <= max_col:
         var v = scores[unsafe_offset = base + c] * scale
         if v > local_max:
             local_max = v
@@ -57,11 +60,11 @@ def _causal_softmax_fwd_kernel(
     var row_max = sdata[unsafe_offset=0]
     barrier()
 
-    # 2. Exp and sum over c <= row
+    # 2. Exp and sum over c <= max_col
     var local_sum: Float32 = 0.0
     c = tid
     while c < t_i:
-        if c <= row:
+        if c <= max_col:
             var e = exp(scores[unsafe_offset = base + c] * scale - row_max)
             probs[unsafe_offset = base + c] = e
             local_sum += e
@@ -84,12 +87,14 @@ def _causal_softmax_fwd_kernel(
 
     # 3. Normalize
     c = tid
-    while c <= row:
+    while c <= max_col:
         probs[unsafe_offset = base + c] = probs[unsafe_offset = base + c] * inv_sum
         c += ATT_BLOCK
 
 
-def _causal_softmax_bwd_kernel(
+def _softmax_bwd_kernel[
+    causal: Bool
+](
     dprobs: Pointer[Float32, ImmutAnyOrigin],
     probs: Pointer[Float32, ImmutAnyOrigin],
     dscores: Pointer[Float32, MutAnyOrigin],
@@ -104,10 +109,11 @@ def _causal_softmax_bwd_kernel(
     var t_i = Int(T)
     var row = bh_row % t_i
     var base = bh_row * t_i
+    var max_col = row if causal else (t_i - 1)
 
     var local_dot: Float32 = 0.0
     var c = tid
-    while c <= row:
+    while c <= max_col:
         local_dot += probs[unsafe_offset = base + c] * dprobs[unsafe_offset = base + c]
         c += ATT_BLOCK
     sdata[unsafe_offset=tid] = local_dot
@@ -126,7 +132,7 @@ def _causal_softmax_bwd_kernel(
 
     c = tid
     while c < t_i:
-        if c <= row:
+        if c <= max_col:
             dscores[unsafe_offset = base + c] = (
                 probs[unsafe_offset = base + c]
                 * (dprobs[unsafe_offset = base + c] - dot)
@@ -147,7 +153,7 @@ def causal_softmax_fwd(
     scale: Float32,
 ) raises:
     """Compute causal scaled softmax forward pass on `[B, n_head, T, T]`."""
-    ctx.enqueue_function[_causal_softmax_fwd_kernel](
+    ctx.enqueue_function[_softmax_fwd_kernel[True]](
         scores.device_buffer,
         probs.device_buffer,
         Int32(T),
@@ -168,7 +174,49 @@ def causal_softmax_bwd(
     scale: Float32,
 ) raises:
     """Compute causal scaled softmax backward pass on `[B, n_head, T, T]`."""
-    ctx.enqueue_function[_causal_softmax_bwd_kernel](
+    ctx.enqueue_function[_softmax_bwd_kernel[True]](
+        dprobs.device_buffer,
+        probs.device_buffer,
+        dscores.device_buffer,
+        Int32(T),
+        scale,
+        grid_dim=B * n_head * T,
+        block_dim=ATT_BLOCK,
+    )
+
+
+def softmax_fwd(
+    ctx: DeviceContext,
+    scores: GpuTensor,
+    mut probs: GpuTensor,
+    B: Int,
+    n_head: Int,
+    T: Int,
+    scale: Float32,
+) raises:
+    """Compute bidirectional (non-causal) scaled softmax forward pass on `[B, n_head, T, T]`."""
+    ctx.enqueue_function[_softmax_fwd_kernel[False]](
+        scores.device_buffer,
+        probs.device_buffer,
+        Int32(T),
+        scale,
+        grid_dim=B * n_head * T,
+        block_dim=ATT_BLOCK,
+    )
+
+
+def softmax_bwd(
+    ctx: DeviceContext,
+    dprobs: GpuTensor,
+    probs: GpuTensor,
+    mut dscores: GpuTensor,
+    B: Int,
+    n_head: Int,
+    T: Int,
+    scale: Float32,
+) raises:
+    """Compute bidirectional (non-causal) scaled softmax backward pass on `[B, n_head, T, T]`."""
+    ctx.enqueue_function[_softmax_bwd_kernel[False]](
         dprobs.device_buffer,
         probs.device_buffer,
         dscores.device_buffer,
