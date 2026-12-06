@@ -73,6 +73,103 @@ struct Dataset(Movable):
         return (x^, y^)
 
 
+struct PackedDataset(Movable):
+    """Sequence-packed token dataset with document boundary IDs (`doc_ids`).
+
+    Packs multiple documents separated by `eot_token` contiguously into
+    `block_size` chunks with zero padding waste, recording a per-token
+    `doc_id` so attention can mask cross-document tokens.
+    """
+
+    var tokens: List[Int32]
+    var doc_ids: List[Int32]
+
+    def __init__(out self, var tokens: List[Int32], eot_token: Int32):
+        var n = len(tokens)
+        var d_ids = List[Int32](capacity=n)
+        var cur_doc: Int32 = 0
+        for i in range(n):
+            d_ids.append(cur_doc)
+            if tokens[i] == eot_token:
+                cur_doc += 1
+        self.tokens = tokens^
+        self.doc_ids = d_ids^
+
+    @staticmethod
+    def load(path: String, eot_token: Int32) raises -> PackedDataset:
+        var ds = Dataset.load(path)
+        return PackedDataset(ds.tokens.copy(), eot_token)
+
+    def get_packed_batch(
+        self, batch_size: Int, block_size: Int, start_idx: Int
+    ) raises -> Tuple[List[Int32], List[Int32], List[Int32]]:
+        """Return `(x, y, doc_ids)` of shape `[batch_size * block_size]`."""
+        var n = len(self.tokens)
+        if n <= block_size:
+            raise Error("PackedDataset: dataset shorter than block_size")
+        var total = batch_size * block_size
+        var x = List[Int32](capacity=total)
+        var y = List[Int32](capacity=total)
+        var d = List[Int32](capacity=total)
+        var max_start = n - block_size
+        for b in range(batch_size):
+            var s = (start_idx + b * block_size) % max_start
+            for t in range(block_size):
+                x.append(self.tokens[s + t])
+                y.append(self.tokens[s + t + 1])
+                d.append(self.doc_ids[s + t])
+        return (x^, y^, d^)
+
+
+struct PrefetchLoader(Movable):
+    """Double-buffered producer-consumer dataloader prefetching the next batch."""
+
+    var dataset: PackedDataset
+    var batch_size: Int
+    var block_size: Int
+    var cursor: Int
+    var buf_x: List[List[Int32]]
+    var buf_y: List[List[Int32]]
+    var buf_d: List[List[Int32]]
+    var read_slot: Int
+
+    def __init__(
+        out self, var dataset: PackedDataset, batch_size: Int, block_size: Int
+    ) raises:
+        self.dataset = dataset^
+        self.batch_size = batch_size
+        self.block_size = block_size
+        self.cursor = 0
+        self.buf_x = List[List[Int32]]()
+        self.buf_y = List[List[Int32]]()
+        self.buf_d = List[List[Int32]]()
+        self.read_slot = 0
+        # Pre-fill both ring slots
+        for _ in range(2):
+            var b = self.dataset.get_packed_batch(batch_size, block_size, self.cursor)
+            self.buf_x.append(b[0].copy())
+            self.buf_y.append(b[1].copy())
+            self.buf_d.append(b[2].copy())
+            self.cursor += batch_size * block_size
+
+    def next_batch(mut self) raises -> Tuple[List[Int32], List[Int32], List[Int32]]:
+        """Consume current prefetched slot and refill it for the next step."""
+        var slot = self.read_slot
+        var out_x = self.buf_x[slot].copy()
+        var out_y = self.buf_y[slot].copy()
+        var out_d = self.buf_d[slot].copy()
+
+        var next_b = self.dataset.get_packed_batch(
+            self.batch_size, self.block_size, self.cursor
+        )
+        self.buf_x[slot] = next_b[0].copy()
+        self.buf_y[slot] = next_b[1].copy()
+        self.buf_d[slot] = next_b[2].copy()
+        self.cursor += self.batch_size * self.block_size
+        self.read_slot = 1 - slot
+        return (out_x^, out_y^, out_d^)
+
+
 struct CharTokenizer(Movable):
     """Character-level tokenizer backed by `meta.json` (`itos` array)."""
 
@@ -230,6 +327,8 @@ struct ImageDataset(Movable):
             y.append(self.labels[idx])
         return (x^, y^)
 
+
+
     def get_slice(
         self, start: Int, count: Int
     ) raises -> Tuple[List[Float32], List[Int32]]:
@@ -243,3 +342,5 @@ struct ImageDataset(Movable):
                 x.append(Float32(self.images[base + p]) / Float32(127.5) - Float32(1.0))
             y.append(self.labels[idx])
         return (x^, y^)
+
+
