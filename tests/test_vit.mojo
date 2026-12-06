@@ -1,6 +1,8 @@
 from std.math import exp
 from max.gpu.host import DeviceContext
-from nanogpt.config import ViTConfig
+from nanogpt.config import ViTConfig, TrainConfig
+from nanogpt.vit import ViT, ViTAdamWState, step_vit_adamw
+from nanogpt.train import get_lr
 from nanogpt.data import ImageDataset
 from nanogpt.tensor import GpuTensor
 from nanogpt.kernels.attention import softmax_fwd, softmax_bwd
@@ -170,9 +172,182 @@ def test_patch_embed_and_cls(ctx: DeviceContext) raises:
         raise Error("cls_pos_add_bwd accumulation mismatch")
 
 
+def _get_vit_param(ctx: DeviceContext, vit: ViT, which: String) raises -> List[Float32]:
+    if which == "patch_w":
+        return vit.params.patch_w.to_host(ctx)
+    elif which == "cls_token":
+        return vit.params.cls_token.to_host(ctx)
+    elif which == "pos_embed":
+        return vit.params.pos_embed.to_host(ctx)
+    elif which == "c_attn_w":
+        return vit.params.blocks[0].c_attn_w.to_host(ctx)
+    elif which == "mlp_fc_w":
+        return vit.params.blocks[0].mlp_fc_w.to_host(ctx)
+    else:
+        return vit.params.head_w.to_host(ctx)
+
+
+def _write_vit_param(ctx: DeviceContext, mut vit: ViT, which: String, vals: List[Float32]) raises:
+    if which == "patch_w":
+        var tmp = GpuTensor.from_host(ctx, vals, vit.params.patch_w.d0, vit.params.patch_w.d1)
+        ctx.enqueue_copy(vit.params.patch_w.device_buffer, tmp.device_buffer)
+    elif which == "cls_token":
+        var tmp = GpuTensor.from_host(ctx, vals, vit.params.cls_token.d0, vit.params.cls_token.d1)
+        ctx.enqueue_copy(vit.params.cls_token.device_buffer, tmp.device_buffer)
+    elif which == "pos_embed":
+        var tmp = GpuTensor.from_host(ctx, vals, vit.params.pos_embed.d0, vit.params.pos_embed.d1)
+        ctx.enqueue_copy(vit.params.pos_embed.device_buffer, tmp.device_buffer)
+    elif which == "c_attn_w":
+        var tmp = GpuTensor.from_host(ctx, vals, vit.params.blocks[0].c_attn_w.d0, vit.params.blocks[0].c_attn_w.d1)
+        ctx.enqueue_copy(vit.params.blocks[0].c_attn_w.device_buffer, tmp.device_buffer)
+    elif which == "mlp_fc_w":
+        var tmp = GpuTensor.from_host(ctx, vals, vit.params.blocks[0].mlp_fc_w.d0, vit.params.blocks[0].mlp_fc_w.d1)
+        ctx.enqueue_copy(vit.params.blocks[0].mlp_fc_w.device_buffer, tmp.device_buffer)
+    else:
+        var tmp = GpuTensor.from_host(ctx, vals, vit.params.head_w.d0, vit.params.head_w.d1)
+        ctx.enqueue_copy(vit.params.head_w.device_buffer, tmp.device_buffer)
+    ctx.synchronize()
+
+
+def _perturb_vit_check(
+    ctx: DeviceContext,
+    mut vit: ViT,
+    which: String,
+    grad_val: Float32,
+    imgs: List[Float32],
+    labels: List[Int32],
+    elem_idx: Int,
+    label: String,
+) raises:
+    var orig = _get_vit_param(ctx, vit, which)
+    var eps = Float32(1e-3)
+
+    var plus = orig.copy()
+    plus[elem_idx] = orig[elem_idx] + eps
+    _write_vit_param(ctx, vit, which, plus)
+    var l_plus = vit.forward(ctx, imgs, labels, False, 0)
+
+    var minus = orig.copy()
+    minus[elem_idx] = orig[elem_idx] - eps
+    _write_vit_param(ctx, vit, which, minus)
+    var l_minus = vit.forward(ctx, imgs, labels, False, 0)
+
+    _write_vit_param(ctx, vit, which, orig)
+    var num_grad = (l_plus - l_minus) / (Float32(2.0) * eps)
+    var diff = num_grad - grad_val
+    if diff < 0.0:
+        diff = -diff
+    if diff >= 2e-2:
+        raise Error(
+            label
+            + " finite-diff mismatch: analytical="
+            + String(grad_val)
+            + " numerical="
+            + String(num_grad)
+        )
+
+
+def test_vit_finite_diff(ctx: DeviceContext) raises:
+    var cfg = ViTConfig(
+        img_size=8,
+        patch_size=4,
+        in_chans=3,
+        num_classes=4,
+        n_layer=2,
+        n_head=2,
+        n_embd=16,
+        dropout=0.0,
+        bias=True,
+    )
+    var B = 2
+    var vit = ViT.create(ctx, cfg, B)
+    vit.init_weights(ctx, 1337)
+
+    var imgs = List[Float32]()
+    for i in range(B * 8 * 8 * 3):
+        imgs.append(Float32((i % 13) - 6) * 0.1)
+    var labels = List[Int32]()
+    labels.append(1)
+    labels.append(3)
+
+    vit.zero_grad(ctx)
+    var _ = vit.forward(ctx, imgs, labels, False, 0)
+    vit.backward(ctx)
+
+    var dpatch = vit.grads.patch_w.to_host(ctx)
+    var dcls = vit.grads.cls_token.to_host(ctx)
+    var dpos = vit.grads.pos_embed.to_host(ctx)
+    var dc_attn = vit.grads.blocks[0].c_attn_w.to_host(ctx)
+    var dmlp_fc = vit.grads.blocks[0].mlp_fc_w.to_host(ctx)
+    var dhead = vit.grads.head_w.to_host(ctx)
+
+    _perturb_vit_check(ctx, vit, "patch_w", dpatch[3], imgs, labels, 3, "patch_w[3]")
+    _perturb_vit_check(ctx, vit, "cls_token", dcls[2], imgs, labels, 2, "cls_token[2]")
+    _perturb_vit_check(ctx, vit, "pos_embed", dpos[4], imgs, labels, 4, "pos_embed[4]")
+    _perturb_vit_check(ctx, vit, "c_attn_w", dc_attn[5], imgs, labels, 5, "c_attn_w[5]")
+    _perturb_vit_check(ctx, vit, "mlp_fc_w", dmlp_fc[7], imgs, labels, 7, "mlp_fc_w[7]")
+    _perturb_vit_check(ctx, vit, "head_w", dhead[1], imgs, labels, 1, "head_w[1]")
+
+
+def test_vit_overfit_batch(ctx: DeviceContext) raises:
+    var cfg = ViTConfig(
+        img_size=8,
+        patch_size=4,
+        in_chans=3,
+        num_classes=4,
+        n_layer=2,
+        n_head=2,
+        n_embd=16,
+        dropout=0.0,
+        bias=True,
+    )
+    var B = 2
+    var vit = ViT.create(ctx, cfg, B)
+    vit.init_weights(ctx, 42)
+    var opt = ViTAdamWState.create(ctx, cfg)
+    var tc = TrainConfig(
+        batch_size=B,
+        max_iters=50,
+        learning_rate=1e-2,
+        min_lr=1e-2,
+        warmup_iters=0,
+        lr_decay_iters=50,
+        weight_decay=0.0,
+        grad_clip=1.0,
+    )
+
+    var imgs = List[Float32]()
+    for i in range(B * 8 * 8 * 3):
+        imgs.append(Float32((i % 17) - 8) * 0.1)
+    var labels = List[Int32]()
+    labels.append(0)
+    labels.append(2)
+
+    var initial_loss = Float32(0.0)
+    var final_loss = Float32(0.0)
+    for step in range(1, 51):
+        vit.zero_grad(ctx)
+        var loss = vit.forward(ctx, imgs, labels, True, UInt64(step))
+        if step == 1:
+            initial_loss = loss
+        vit.backward(ctx)
+        step_vit_adamw(ctx, vit, opt, get_lr(step, tc), tc, step)
+        final_loss = loss
+
+    if final_loss >= 0.1 or final_loss >= initial_loss * 0.1:
+        raise Error(
+            "ViT failed to overfit batch: initial="
+            + String(initial_loss)
+            + " final="
+            + String(final_loss)
+        )
+
+
 def main() raises:
     var ctx = DeviceContext()
     test_vit_config_and_dataset()
     test_bidirectional_softmax(ctx)
     test_patch_embed_and_cls(ctx)
+    test_vit_finite_diff(ctx)
+    test_vit_overfit_batch(ctx)
     print("test_vit PASSED!")
